@@ -1002,11 +1002,17 @@ class _MatrixHomePageState extends State<MatrixHomePage>
     ], force: force));
   }
 
+  bool _supportPinned(_RoomSnapshot room) =>
+      room.isDirect &&
+      _identityCache.contactsByMatrixId[room.directPeerId]?.supportChatPinned ==
+          true;
+
   void _identityChanged() {
     // A repository refresh can publish an equivalent projection.  Until the
     // keyed identity subscription lands, correctness requires invalidation.
     _roomProjectionCache.clear();
     _conversationRows.clear();
+    if (mounted) setState(() {});
     unawaited(_processPendingDirectInvites(forceDirectory: true));
     unawaited(_refreshClientSnapshot());
   }
@@ -1386,7 +1392,7 @@ class _MatrixHomePageState extends State<MatrixHomePage>
               ]),
         unreadCount: room.unread,
         muted: room.muted,
-        pinnedGroup: room.preference.pinned,
+        pinnedGroup: room.preference.pinned || _supportPinned(room),
         onTap: widget.previewOnly && !widget.localNavigation
             ? null
             : () => _openRoom(room),
@@ -1494,7 +1500,9 @@ class _MatrixHomePageState extends State<MatrixHomePage>
           roomId: room.id,
           isGroup: !room.isDirect,
           lastActivity: room.lastActivity,
-          preference: room.preference,
+          preference: _supportPinned(room)
+              ? room.preference.copyWith(pinned: true)
+              : room.preference,
         ),
     ], draftRoomIds: RoomDraftStore.shared.draftRoomIds);
     final orderedRooms = [for (final item in ordered) roomById[item.roomId]!];
@@ -1508,7 +1516,22 @@ class _MatrixHomePageState extends State<MatrixHomePage>
     final rooms = activeRooms
         .where((room) => !foldedRooms.contains(room))
         .toList(growable: false);
-    final pinnedCount = rooms.where((room) => room.preference.pinned).length;
+    final directPeers = {
+      for (final room in _rooms)
+        if (room.isDirect) room.directPeerId,
+    };
+    final pendingSupport = _identityCache.contactsByMatrixId.values
+        .where((contact) =>
+            contact.supportChatPinned &&
+            contact.matrixUserId.isNotEmpty &&
+            contact.matrixUserId != widget.matrix.userId &&
+            !blockedContacts.isMatrixIdBlocked(contact.matrixUserId) &&
+            !directPeers.contains(contact.matrixUserId))
+        .toList()
+      ..sort((a, b) => a.userId.compareTo(b.userId));
+    final pinnedCount = rooms
+        .where((room) => room.preference.pinned || _supportPinned(room))
+        .length;
     return WeChatPageScaffold.navigation(
       backgroundColor: WeChatColors.pageBackground(context),
       navigationBar: CupertinoNavigationBar(
@@ -1558,7 +1581,10 @@ class _MatrixHomePageState extends State<MatrixHomePage>
       child: SafeArea(
         child: Builder(builder: (context) {
           final invites = _pendingInviteRooms;
-          final body = rooms.isEmpty && foldedRooms.isEmpty && invites.isEmpty
+          final body = rooms.isEmpty &&
+                  foldedRooms.isEmpty &&
+                  invites.isEmpty &&
+                  pendingSupport.isEmpty
               ? (!_hasClientSnapshot || _unresolvedRoomCount > 0
                   ? Center(
                       child: _localSnapshotFailed
@@ -1578,6 +1604,7 @@ class _MatrixHomePageState extends State<MatrixHomePage>
               : ListView.separated(
                   padding: EdgeInsets.zero,
                   itemCount: invites.length +
+                      pendingSupport.length +
                       rooms.length +
                       (foldedRooms.isEmpty ? 0 : 1),
                   separatorBuilder: (_, __) => Padding(
@@ -1610,7 +1637,31 @@ class _MatrixHomePageState extends State<MatrixHomePage>
                         ),
                       );
                     }
-                    final adjustedIndex = index - invites.length;
+                    final afterInvites = index - invites.length;
+                    if (afterInvites < pendingSupport.length) {
+                      final contact = pendingSupport[afterInvites];
+                      return ConversationListTile(
+                        key: ValueKey('support-contact-${contact.userId}'),
+                        title: contact.displayName,
+                        subtitle: '',
+                        timeLabel: '',
+                        pinnedGroup: true,
+                        userId: contact.userId,
+                        matrixUserId: contact.matrixUserId,
+                        supportIdentities:
+                            widget.previewOnly ? null : _supportIdentities,
+                        avatar: MatrixUserAvatar(
+                            avatarMedia: widget.matrix,
+                            nickname: contact.displayName,
+                            fallbackSeed: contact.userId,
+                            fallbackAvatarUrl: contact.avatarUrl,
+                            size: WeChatDimensions.conversationAvatar),
+                        onTap: widget.onMessage == null
+                            ? null
+                            : () => widget.onMessage!(contact),
+                      );
+                    }
+                    final adjustedIndex = afterInvites - pendingSupport.length;
                     if (foldedRooms.isNotEmpty &&
                         adjustedIndex == pinnedCount) {
                       return ConversationListTile(

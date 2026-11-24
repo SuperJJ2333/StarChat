@@ -1,6 +1,8 @@
+import '../../features/contacts/member_selection_list.dart';
 import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/gestures.dart' show computeHitSlop;
 
 import '../../core/performance_trace.dart';
 import '../../features/contacts/member_directory_service.dart';
@@ -66,7 +68,7 @@ final class ChatSearchPage extends StatefulWidget {
   final List<MemberDirectoryEntry> Function()? liveMemberEntries;
 
   /// 点击结果 → 定位原消息（统一走定位服务）。
-  final void Function(String eventId) onJumpToMessage;
+  final FutureOr<void> Function(String eventId) onJumpToMessage;
 
   /// 发送者显示名解析（结果行顶部：备注>昵称>用户名）。
   final String Function(String senderId)? senderDisplayName;
@@ -104,8 +106,16 @@ final class ChatSearchPage extends StatefulWidget {
 final class _ChatSearchPageState extends State<ChatSearchPage> {
   List<MemberDirectoryEntry> get memberEntries =>
       widget.liveMemberEntries?.call() ?? widget.memberEntries;
+  Map<String, MemberDirectoryEntry>? _resultsDirectory;
+  Map<String, MemberDirectoryEntry> get _membersById => _resultsDirectory ??= {
+        for (final entry in memberEntries) entry.userId: entry
+      };
   final _input = TextEditingController();
   final _scroll = ScrollController();
+  final _resultViewport = GlobalKey();
+  int _resultCenter = 0;
+  String? _mediaCenterDay;
+  int _mediaLeadingSlots = 0;
   ChatSearchQueryController? _controller;
   ChatSearchStateChange _state = const ChatSearchStateChange.empty();
   ChatSearchResultPage? _lastPage;
@@ -113,6 +123,8 @@ final class _ChatSearchPageState extends State<ChatSearchPage> {
   bool _loadingMore = false;
   bool _loadMoreFailed = false;
   bool _newMessagesAvailable = false;
+  String? _jumpingTo;
+  ({int pointer, Offset start, Completer<void> released})? _resultPress;
   int _queryGeneration = 0;
 
   @override
@@ -132,6 +144,11 @@ final class _ChatSearchPageState extends State<ChatSearchPage> {
   @override
   void didUpdateWidget(covariant ChatSearchPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.memberEntries != widget.memberEntries ||
+        oldWidget.liveMemberEntries != widget.liveMemberEntries ||
+        oldWidget.identityChanges != widget.identityChanges) {
+      _resultsDirectory = null;
+    }
     if (oldWidget.identityChanges != widget.identityChanges) {
       oldWidget.identityChanges?.removeListener(_identityChanged);
       widget.identityChanges?.addListener(_identityChanged);
@@ -148,6 +165,7 @@ final class _ChatSearchPageState extends State<ChatSearchPage> {
   }
 
   void _identityChanged() {
+    _resultsDirectory = null;
     if (mounted) setState(() {});
   }
 
@@ -160,6 +178,7 @@ final class _ChatSearchPageState extends State<ChatSearchPage> {
 
   void _historyChanged() {
     if (!mounted) return;
+    _endResultPress();
     _debounce?.cancel();
     _controller!.invalidate(
       restartReason: PerformanceSearchRestartReason.safetyInvalidation,
@@ -171,6 +190,9 @@ final class _ChatSearchPageState extends State<ChatSearchPage> {
     // while the replacement query is waiting or fails.
     setState(() {
       _lastPage = null;
+      _resultCenter = 0;
+      _mediaCenterDay = null;
+      _mediaLeadingSlots = 0;
       _state = const ChatSearchStateChange.empty();
       _loadingMore = false;
       _loadMoreFailed = false;
@@ -183,6 +205,7 @@ final class _ChatSearchPageState extends State<ChatSearchPage> {
 
   @override
   void dispose() {
+    _endResultPress();
     widget.identityChanges?.removeListener(_identityChanged);
     widget.historyChanges?.removeListener(_historyChanged);
     widget.ordinaryAppends?.removeListener(_ordinaryAppendChanged);
@@ -197,6 +220,8 @@ final class _ChatSearchPageState extends State<ChatSearchPage> {
   }
 
   void _onChanged(String value) {
+    _endResultPress();
+    _queryGeneration++;
     widget.onSearchInvalidated?.call();
     setState(() {
       _newMessagesAvailable = false;
@@ -207,6 +232,7 @@ final class _ChatSearchPageState extends State<ChatSearchPage> {
   }
 
   Future<void> _execute() async {
+    _endResultPress();
     widget.onSearchInvalidated?.call();
     _debounce?.cancel();
     _queryGeneration++;
@@ -224,6 +250,13 @@ final class _ChatSearchPageState extends State<ChatSearchPage> {
             // 翻页修复：新查询结果到达时更新 _lastPage（此后 _loadMore
             // 追加的页不会被 build 覆盖——build 只读不写）。
             if (change is ChatSearchLoadedState) {
+              if ((_resultCenter != 0 || _mediaCenterDay != null) &&
+                  _scroll.hasClients) {
+                _scroll.position.correctBy(-_scroll.position.pixels);
+              }
+              _resultCenter = 0;
+              _mediaCenterDay = null;
+              _mediaLeadingSlots = 0;
               _lastPage = change.page;
             }
           });
@@ -231,6 +264,16 @@ final class _ChatSearchPageState extends State<ChatSearchPage> {
       );
     } catch (_) {
       // The controller already publishes the failure state for the current query.
+    }
+  }
+
+  Future<void> _openResult(String id) async {
+    if (_jumpingTo != null) return;
+    setState(() => _jumpingTo = id);
+    try {
+      await widget.onJumpToMessage(id);
+    } finally {
+      if (mounted) setState(() => _jumpingTo = null);
     }
   }
 
@@ -251,13 +294,6 @@ final class _ChatSearchPageState extends State<ChatSearchPage> {
         child: Column(children: [
           _searchBar(dark),
           _filterChips(controller),
-          if (_newMessagesAvailable)
-            CupertinoButton(
-              key: const Key('chat-search-refresh-new'),
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-              onPressed: _execute,
-              child: const Text('有新消息，点击更新'),
-            ),
           Expanded(child: _body(controller)),
         ]),
       ),
@@ -277,6 +313,14 @@ final class _ChatSearchPageState extends State<ChatSearchPage> {
             onSubmitted: (_) => _execute(),
           ),
         ),
+        if (_newMessagesAvailable)
+          CupertinoButton(
+            key: const Key('chat-search-refresh-new'),
+            minimumSize: Size.zero,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            onPressed: _execute,
+            child: const Text('有新消息，点击更新', style: TextStyle(fontSize: 13)),
+          ),
       ]),
     );
   }
@@ -434,11 +478,35 @@ final class _ChatSearchPageState extends State<ChatSearchPage> {
     _scheduleAutomaticPage(page);
     if (page != null && page.items.isEmpty == false) {
       return Column(children: [
+        Expanded(
+            child: Listener(
+                onPointerDown: (event) {
+                  if (!page.includesWindowPreview || page.nextCursor == null) {
+                    return;
+                  }
+                  _resultPress ??= (
+                    pointer: event.pointer,
+                    start: event.position,
+                    released: Completer<void>()
+                  );
+                },
+                onPointerMove: (event) {
+                  final press = _resultPress;
+                  if (press != null &&
+                      press.pointer == event.pointer &&
+                      (event.position - press.start).distance >
+                          computeHitSlop(event.kind,
+                              MediaQuery.gestureSettingsOf(context))) {
+                    _endResultPress(event.pointer);
+                  }
+                },
+                onPointerUp: (event) => _endResultPress(event.pointer),
+                onPointerCancel: (event) => _endResultPress(event.pointer),
+                child: _results(controller, page))),
         if (_state is ChatSearchLoadingState)
           _inlineStatus(const Text('正在查询…',
               style:
                   TextStyle(fontSize: 13, color: WeChatColors.textSecondary))),
-        Expanded(child: _results(controller, page)),
         if (_state is ChatSearchFailedState)
           _inlineStatus(CupertinoButton(
             key: const Key('chat-search-retry'),
@@ -513,28 +581,64 @@ final class _ChatSearchPageState extends State<ChatSearchPage> {
           }
           return false;
         },
-        child: _MediaGrid(
-          messages: page.items,
-          controller: _scroll,
-          thumbnailBuilder: widget.mediaThumbnailBuilder,
-          onOpen: (message) =>
-              (widget.onOpenMedia ?? widget.onJumpToMessage)(message.eventId),
-          footer: page.nextCursor == null
-              ? null
-              : Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: _loadingMore
-                      ? const Center(child: CupertinoActivityIndicator())
-                      : _loadMoreFailed
-                          ? CupertinoButton(
-                              key: const Key('chat-search-page-retry'),
-                              onPressed: () => _loadMore(page),
-                              child: const Text('加载失败，点击重试'))
-                          : const SizedBox(height: 1),
-                ),
-        ),
+        child: SizedBox(
+            key: _resultViewport,
+            child: _MediaGrid(
+              messages: page.items,
+              centerDay: _mediaCenterDay,
+              leadingSlots: _mediaLeadingSlots,
+              controller: _scroll,
+              thumbnailBuilder: widget.mediaThumbnailBuilder,
+              onOpen: (message) => (widget.onOpenMedia ??
+                  widget.onJumpToMessage)(message.eventId),
+              footer: page.nextCursor == null
+                  ? null
+                  : Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: _loadingMore
+                          ? const Center(child: CupertinoActivityIndicator())
+                          : _loadMoreFailed
+                              ? CupertinoButton(
+                                  key: const Key('chat-search-page-retry'),
+                                  onPressed: () => _loadMore(page),
+                                  child: const Text('加载失败，点击重试'))
+                              : const SizedBox(height: 1),
+                    ),
+            )),
       );
     }
+    Widget row(BuildContext context, int index) {
+      if (index == page.items.length) {
+        if (_loadingMore) {
+          return const Padding(
+              padding: EdgeInsets.all(16),
+              child: Center(child: CupertinoActivityIndicator(radius: 10)));
+        }
+        if (!_loadMoreFailed) return const SizedBox(height: 1);
+        return Padding(
+            padding: const EdgeInsets.all(12),
+            child: CupertinoButton(
+                key: const Key('chat-search-page-retry'),
+                onPressed: () => _loadMore(page),
+                child: const Text('加载失败，点击重试')));
+      }
+      final message = page.items[index];
+      final member = _membersById[message.senderId] ??
+          MemberDirectoryEntry(
+              userId: message.senderId, nickname: message.senderDisplayName);
+      return IndexedSemantics(
+          index: index,
+          child: _ResultRow(
+              message: message,
+              keyword: controller.hasKeywordInput ? _input.text.trim() : '',
+              displayName: widget.senderDisplayName?.call(message.senderId) ??
+                  member.displayName,
+              avatar: widget.memberAvatarBuilder?.call(context, member),
+              locating: _jumpingTo == message.eventId,
+              onTap: () => _openResult(message.eventId)));
+    }
+
+    const center = ValueKey('chat-search-list-origin');
     return NotificationListener<ScrollNotification>(
       onNotification: (notification) {
         // 滚动接近底部（80%+）且有下一页 → loadMore。
@@ -547,48 +651,119 @@ final class _ChatSearchPageState extends State<ChatSearchPage> {
         }
         return false;
       },
-      child: ListView.builder(
-        key: const Key('chat-search-results'),
-        controller: _scroll,
-        itemCount: page.items.length + (page.nextCursor != null ? 1 : 0),
-        itemBuilder: (context, index) {
-          if (index >= page.items.length) {
-            // 页脚三态：正在加载 / 已到末尾（无 footer）/ 翻页失败重试。
-            if (_loadingMore) {
-              return const Padding(
-                padding: EdgeInsets.all(16),
-                child: Center(child: CupertinoActivityIndicator(radius: 10)),
-              );
-            }
-            if (!_loadMoreFailed) return const SizedBox(height: 1);
-            return Padding(
-              padding: const EdgeInsets.all(12),
-              child: CupertinoButton(
-                key: const Key('chat-search-page-retry'),
-                onPressed: () => _loadMore(page),
-                child: const Text('加载失败，点击重试'),
-              ),
-            );
-          }
-          final message = page.items[index];
-          final member = memberEntries
-                  .where((entry) => entry.userId == message.senderId)
-                  .firstOrNull ??
-              MemberDirectoryEntry(
-                userId: message.senderId,
-                nickname: message.senderDisplayName,
-              );
-          return _ResultRow(
-            message: message,
-            keyword: controller.hasKeywordInput ? _input.text.trim() : '',
-            displayName: widget.senderDisplayName?.call(message.senderId) ??
-                member.displayName,
-            avatar: widget.memberAvatarBuilder?.call(context, member),
-            onTap: () => widget.onJumpToMessage(message.eventId),
-          );
-        },
-      ),
+      child: SizedBox(
+          key: _resultViewport,
+          child: CustomScrollView(
+            key: const Key('chat-search-results'),
+            controller: _scroll,
+            center: center,
+            semanticChildCount: page.items.length,
+            slivers: [
+              if (_resultCenter > 0)
+                SliverList.builder(
+                    addSemanticIndexes: false,
+                    itemCount: _resultCenter,
+                    itemBuilder: (context, index) =>
+                        row(context, _resultCenter - index - 1)),
+              SliverList.builder(
+                  key: center,
+                  addSemanticIndexes: false,
+                  itemCount: page.items.length -
+                      _resultCenter +
+                      (page.nextCursor == null ? 0 : 1),
+                  itemBuilder: (context, index) =>
+                      row(context, _resultCenter + index)),
+            ],
+          )),
     );
+  }
+
+  void _endResultPress([int? pointer]) {
+    final press = _resultPress;
+    if (press == null || (pointer != null && pointer != press.pointer)) return;
+    _resultPress = null;
+    press.released.complete();
+  }
+
+  bool _reordersPreview(
+          ChatSearchResultPage current, ChatSearchResultPage next) =>
+      current.includesWindowPreview &&
+      current.items.isNotEmpty &&
+      next.items.length > current.items.length &&
+      next.items[current.items.length - 1].eventId !=
+          current.items.last.eventId;
+
+  /// Anchor a re-ordered result page to its first visible complete row before
+  /// layout. The two lazy slivers keep newer and older hits scrollable at
+  /// their actual heights without waiting for a painted correction.
+  void _preserveReadingRow(
+      ChatSearchResultPage current, ChatSearchResultPage next) {
+    if (!_scroll.hasClients) {
+      return;
+    }
+    final context = _resultViewport.currentContext;
+    final viewport = context?.findRenderObject();
+    if (context is! Element || viewport is! RenderBox || !viewport.hasSize) {
+      return;
+    }
+    final position = _scroll.position;
+    if (position.extentBefore < .5) {
+      if (_resultCenter != 0 || _mediaCenterDay != null) {
+        _resultCenter = 0;
+        _mediaCenterDay = null;
+        _mediaLeadingSlots = 0;
+        position.correctBy(-position.pixels);
+      }
+      return;
+    }
+    ({String id, double top, double height, bool media})? complete, partial;
+    void visit(Element element) {
+      final widget = element.widget;
+      final key = widget.key;
+      final id = widget is _ResultRow
+          ? widget.message.eventId
+          : key is _MediaTileId
+              ? key.value
+              : null;
+      if (id == null) {
+        element.visitChildren(visit);
+        return;
+      }
+      final box = element.findRenderObject();
+      if (box is! RenderBox || !box.attached || !box.hasSize) return;
+      final y = box.localToGlobal(Offset.zero, ancestor: viewport).dy;
+      final bottom = y + box.size.height;
+      if (bottom <= 0 || y >= viewport.size.height) return;
+      final anchor =
+          (id: id, top: y, height: box.size.height, media: key is _MediaTileId);
+      partial ??= anchor;
+      if (y >= 0 &&
+          bottom <= viewport.size.height &&
+          (complete == null || y < complete!.top)) {
+        complete = anchor;
+      }
+    }
+
+    context.visitChildren(visit);
+    final reading = complete ?? partial;
+    if (reading == null) return;
+    final index = next.items.indexWhere((row) => row.eventId == reading.id);
+    if (index < 0) return;
+    if (reading.media) {
+      final day = _MediaGrid.dayOf(next.items[index]);
+      final before = _MediaGrid.indexInDay(current.items, reading.id, day) +
+          (_mediaCenterDay == day ? _mediaLeadingSlots : 0);
+      final after = _MediaGrid.indexInDay(next.items, reading.id, day);
+      // Preserve the column too when an incomplete row arrives for this day.
+      _mediaLeadingSlots = (before - after) % _MediaGrid.columns;
+      _mediaCenterDay = day;
+      final rowsBefore = (after + _mediaLeadingSlots) ~/ _MediaGrid.columns;
+      final fromDayStart = rowsBefore * (reading.height + _MediaGrid.spacing);
+      position.correctBy(fromDayStart - reading.top - position.pixels);
+      return;
+    }
+    _resultCenter = index;
+    position.correctBy(-reading.top - position.pixels);
   }
 
   bool _automaticPageScheduled = false;
@@ -613,7 +788,8 @@ final class _ChatSearchPageState extends State<ChatSearchPage> {
       }
       // One page per frame; short viewports and zero-hit continuations must
       // progress without requiring a scroll gesture that cannot be performed.
-      if (page.items.isEmpty ||
+      if (page.isWindowPreview ||
+          page.items.isEmpty ||
           (_scroll.hasClients && _scroll.position.extentAfter < 200)) {
         unawaited(_loadMore(page));
       }
@@ -634,7 +810,13 @@ final class _ChatSearchPageState extends State<ChatSearchPage> {
     });
     try {
       final next = await _controller!.loadMore(current);
+      final reorders = _reordersPreview(current, next);
+      final press = _resultPress;
+      // Rebinding a lazy row between down and up cancels Flutter's tap.
+      // Release at drag slop so an actual scroll still anchors immediately.
+      if (reorders && press != null) await press.released.future;
       if (mounted && generation == _queryGeneration && !next.stale) {
+        if (reorders) _preserveReadingRow(current, next);
         setState(() => _lastPage = next);
       }
     } catch (_) {
@@ -656,6 +838,7 @@ final class _ResultRow extends StatelessWidget {
     required this.keyword,
     required this.displayName,
     required this.onTap,
+    required this.locating,
     this.avatar,
   });
 
@@ -663,6 +846,7 @@ final class _ResultRow extends StatelessWidget {
   final String keyword;
   final String displayName;
   final VoidCallback onTap;
+  final bool locating;
   final Widget? avatar;
 
   @override
@@ -716,6 +900,10 @@ final class _ResultRow extends StatelessWidget {
                                   fontSize: 15, fontWeight: FontWeight.w600)),
                         ),
                         const SizedBox(width: 8),
+                        if (locating)
+                          const Padding(
+                              padding: EdgeInsets.only(right: 6),
+                              child: CupertinoActivityIndicator(radius: 7)),
                         Text(
                           formatSearchResultTime(message.timestamp),
                           style: const TextStyle(
@@ -801,13 +989,9 @@ final class _MemberPickerPageState extends State<MemberPickerPage> {
           : WeChatColors.lightPageBackground,
       child: SafeArea(
         child: Column(children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
-            child: CupertinoSearchTextField(
-              key: const Key('member-picker-search'),
-              placeholder: '搜索',
-              onChanged: (value) => setState(() => _query = value),
-            ),
+          MemberSelectionSearch(
+            fieldKey: const Key('member-picker-search'),
+            onChanged: (value) => setState(() => _query = value),
           ),
           Expanded(
             child: sorted.isEmpty
@@ -837,59 +1021,23 @@ final class _MemberPickerPageState extends State<MemberPickerPage> {
                                     color: WeChatColors.textTertiary)),
                           ),
                           for (final member in members)
-                            GestureDetector(
-                              key: Key('member-picker-${member.userId}'),
-                              onTap: () => Navigator.of(context).pop(member),
-                              child: Container(
-                                decoration: BoxDecoration(
-                                  color: dark
-                                      ? WeChatColors.darkSurface
-                                      : WeChatColors.lightSurface,
-                                ),
-                                // 需求 §19：行底分隔线统一由共享渐隐分割线承担。
-                                child: Stack(
-                                  children: [
-                                    Padding(
-                                      padding: const EdgeInsets.symmetric(
-                                          horizontal: 16, vertical: 10),
-                                      child: Row(children: [
-                                        widget.avatarBuilder
-                                                ?.call(context, member) ??
-                                            UserAvatar(
-                                              nickname: member.displayName,
-                                              fallbackSeed: member.userId,
-                                              diagnosticSource:
-                                                  'search-member-picker',
-                                              size: 36,
-                                            ),
-                                        const SizedBox(width: 10),
-                                        Expanded(
-                                          child: Text(member.displayName,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: const TextStyle(
-                                                  fontSize: 15)),
-                                        ),
-                                        if (member.hasLeftGroup)
-                                          const Text('已离群',
-                                              style: TextStyle(
-                                                  fontSize: 12,
-                                                  color: WeChatColors
-                                                      .textTertiary)),
-                                      ]),
+                            Column(children: [
+                              MemberSelectionRow(
+                                key: Key('member-picker-${member.userId}'),
+                                title: member.displayName,
+                                avatar: widget.avatarBuilder?.call(context, member) ??
+                                    UserAvatar(
+                                      nickname: member.displayName,
+                                      fallbackSeed: member.userId,
+                                      diagnosticSource: 'search-member-picker',
+                                      size: WeChatDimensions.contactAvatar,
                                     ),
-                                    const Positioned(
-                                      left: 0,
-                                      right: 0,
-                                      bottom: 0,
-                                      child: WeChatGradientDivider(
-                                          key: Key(
-                                              'chat-search-member-row-divider')),
-                                    ),
-                                  ],
-                                ),
+                                trailing: member.hasLeftGroup ? const Text('已离群',
+                                    style: TextStyle(fontSize: 12, color: WeChatColors.textTertiary)) : null,
+                                onTap: () => Navigator.of(context).pop(member),
                               ),
-                            ),
+                              const WeChatGradientDivider(key: Key('chat-search-member-row-divider')),
+                            ]),
                         ],
                       );
                     },
@@ -1471,31 +1619,59 @@ final class ChatCategoryPage extends StatelessWidget {
 }
 
 /// Lazy slivers keep only visible thumbnail rows alive, including across pages.
+final class _MediaTileId extends ValueKey<String> {
+  const _MediaTileId(super.value);
+}
+
 final class _MediaGrid extends StatelessWidget {
   const _MediaGrid(
       {required this.messages,
       required this.onOpen,
       this.thumbnailBuilder,
       this.controller,
+      this.centerDay,
+      this.leadingSlots = 0,
       this.footer});
   final List<ChatSearchMessage> messages;
   final void Function(ChatSearchMessage) onOpen;
   final Widget Function(BuildContext, ChatSearchMessage)? thumbnailBuilder;
   final ScrollController? controller;
+  final String? centerDay;
+  final int leadingSlots;
   final Widget? footer;
+  static const columns = 3;
+  static const spacing = 2.0;
+  static String dayOf(ChatSearchMessage message) {
+    final date = message.timestamp.toLocal();
+    return '${date.year}-${date.month}-${date.day}';
+  }
+
+  static int indexInDay(List<ChatSearchMessage> items, String id, String day) {
+    var index = 0;
+    for (final item in items) {
+      if (item.eventId == id) return index;
+      if (dayOf(item) == day) index++;
+    }
+    return -1;
+  }
 
   @override
   Widget build(BuildContext context) {
     final groups = <String, List<ChatSearchMessage>>{};
     for (final message in messages) {
-      final date = message.timestamp.toLocal();
-      groups
-          .putIfAbsent('${date.year}-${date.month}-${date.day}', () => [])
-          .add(message);
+      groups.putIfAbsent(dayOf(message), () => []).add(message);
     }
+    final beforeCenter = centerDay == null
+        ? const <String>{}
+        : groups.keys.takeWhile((day) => day != centerDay).toSet();
+    int slots(String day) => day == centerDay ? leadingSlots : 0;
+    int cellCount(String day, int count) => beforeCenter.contains(day)
+        ? ((count + columns - 1) ~/ columns) * columns
+        : count + slots(day);
     return CustomScrollView(
       key: const Key('chat-search-media-grid'),
       controller: controller,
+      center: centerDay == null ? null : ValueKey('media-grid-$centerDay'),
       slivers: [
         for (final group in groups.entries) ...[
           SliverToBoxAdapter(
@@ -1506,14 +1682,28 @@ final class _MediaGrid extends StatelessWidget {
                     fontSize: 13, color: WeChatColors.textSecondary)),
           )),
           SliverPadding(
+              key: ValueKey('media-grid-${group.key}'),
               padding: const EdgeInsets.symmetric(horizontal: 2),
               sliver: SliverGrid(
                 gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: 3, mainAxisSpacing: 2, crossAxisSpacing: 2),
+                    crossAxisCount: columns,
+                    mainAxisSpacing: spacing,
+                    crossAxisSpacing: spacing),
                 delegate: SliverChildBuilderDelegate((context, index) {
-                  final message = group.value[index];
+                  final count = cellCount(group.key, group.value.length);
+                  // Slivers above the center grow upward. Reverse their rows,
+                  // preserving the chronological column order within each row.
+                  final dataIndex = beforeCenter.contains(group.key)
+                      ? (count ~/ columns - 1 - index ~/ columns) * columns +
+                          index % columns
+                      : index - slots(group.key);
+                  if (dataIndex < 0 || dataIndex >= group.value.length) {
+                    return const SizedBox.shrink();
+                  }
+                  final message = group.value[dataIndex];
                   final seconds = message.duration?.inSeconds;
                   return Semantics(
+                    key: _MediaTileId(message.eventId),
                     button: true,
                     label: message.isVideo ? '播放视频' : '查看图片',
                     child: GestureDetector(
@@ -1552,7 +1742,7 @@ final class _MediaGrid extends StatelessWidget {
                       ]),
                     ),
                   );
-                }, childCount: group.value.length),
+                }, childCount: cellCount(group.key, group.value.length)),
               )),
         ],
         if (footer != null) SliverToBoxAdapter(child: footer),

@@ -21,6 +21,13 @@ enum NotificationMessageKind {
   other,
 }
 
+typedef NotificationAvatarMember = ({
+  String name,
+  String seed,
+  String? url,
+  Map<String, String> headers
+});
+
 final class NotificationEvent {
   const NotificationEvent({
     required this.eventId,
@@ -36,6 +43,7 @@ final class NotificationEvent {
     this.avatarUrl,
     this.avatarHeaders = const {},
     this.avatarSeed,
+    this.groupAvatarMembers = const [],
     this.unreadCount,
     this.isSystem = false,
   });
@@ -66,6 +74,9 @@ final class NotificationEvent {
   final String? avatarUrl;
   final Map<String, String> avatarHeaders;
   final String? avatarSeed;
+  final List<NotificationAvatarMember> groupAvatarMembers;
+
+  bool get hasAvatar => avatarUrl != null || groupAvatarMembers.isNotEmpty;
 
   /// 该会话当前未读数（含本条；系统通知 number 角标）。
   final int? unreadCount;

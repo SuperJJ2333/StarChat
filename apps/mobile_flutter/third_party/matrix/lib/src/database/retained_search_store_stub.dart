@@ -1,6 +1,8 @@
 import 'package:matrix/src/database/database_api.dart';
 
 class RetainedSearchStore {
+  static const states = 'matrix_retained_search_state';
+  bool hasPrepared(String roomId) => false;
   RetainedSearchStore(Object collection, TimelineSearchMigrationReader? reader);
   bool get ownsTransaction => false;
   Future<void> open() async {}

@@ -18,15 +18,23 @@ final class RoomTimelineViewport<T> {
   List<RoomMessageViewModel> _models = const [];
   int _start = 0;
   int _count;
+  List<int> _sectionStarts = const [];
+  int _earliest = 0, _end = 0;
+  String? _locatedId;
   bool _latest = true;
   String? _startId;
   int get total => _source.length;
-  bool get hasEarlier => _start > 0;
-  bool get hasLater => _start + _count < total;
+  int get _latestStart => (_end - _count).clamp(_earliest, _end);
+  bool get hasEarlier => _start > _earliest;
+  bool get hasLater => _start + _count < _end;
   int get retainedModels => _models.length;
   bool get followsLatest => _latest;
+  T? get firstInSection => _earliest < _end ? _source[_earliest] : null;
+  T? get firstInNewerSection => _end < total ? _source[_end] : null;
 
-  void update(List<T> source) {
+  /// Each ascending section start marks an unfinished source page. Stored rows
+  /// stay queryable, but a displayed window stays inside one connected section.
+  void update(List<T> source, {List<int> sectionStarts = const []}) {
     var firstChanged = 0;
     var sourceChanged = source.length != _source.length;
     final common =
@@ -49,13 +57,28 @@ final class RoomTimelineViewport<T> {
       }
     }
     if (sourceChanged) _source = List.unmodifiable(source);
+    _sectionStarts = sectionStarts;
+    _selectSection();
     if (_latest) {
-      _start = (total - _count).clamp(0, total);
+      _start = _latestStart;
     } else {
-      _start = _indices[_startId] ??
-          _start.clamp(0, (total - _count).clamp(0, total));
+      _start = (_indices[_startId] ?? _start.clamp(_earliest, _latestStart))
+          .clamp(_earliest, _end);
     }
     _remember();
+  }
+
+  void _selectSection() {
+    final target = _indices[_locatedId] ?? total;
+    _earliest = 0;
+    _end = total;
+    for (final boundary in _sectionStarts) {
+      if (boundary > target) {
+        _end = boundary;
+        break;
+      }
+      _earliest = boundary;
+    }
   }
 
   void _remember() {
@@ -69,28 +92,45 @@ final class RoomTimelineViewport<T> {
 
   void latest() {
     _latest = true;
-    _start = (total - _count).clamp(0, total);
+    _locatedId = null;
+    _selectSection();
+    _start = _latestStart;
     _remember();
   }
 
   bool anchor(String id) {
     final index = _indices[id];
     if (index == null) return false;
+    _locatedId = id;
+    _selectSection();
     _latest = false;
     _count = maximumCount;
-    _start = (index - maximumCount ~/ 2)
-        .clamp(0, (total - maximumCount).clamp(0, total));
+    _start = (index - maximumCount ~/ 2).clamp(_earliest, _latestStart);
     _remember();
     return true;
   }
 
+  /// Keep the exact bounded page when a single room becomes a merged conversation.
+  void retainWindow(List<RoomMessageViewModel> rows) {
+    final start = rows.map((row) => _indices[row.id]).nonNulls.firstOrNull;
+    if (start == null) return;
+    _count = rows.length.clamp(initialCount, maximumCount);
+    _start = start;
+    _latest = false;
+    if (start < _earliest || start >= _end) {
+      _locatedId = idOf(_source[start]);
+      _selectSection();
+    }
+    _remember();
+  }
+
   void earlier({String? retainEventId}) {
     final previousStart = _start;
-    final end = (_start + _count).clamp(0, total);
+    final end = (_start + _count).clamp(_earliest, _end);
     _count = maximumCount;
-    _start = (_start - maximumCount ~/ 2).clamp(0, total);
+    _start = (_start - maximumCount ~/ 2).clamp(_earliest, _end);
     if (end - _start < maximumCount) {
-      _start = (end - maximumCount).clamp(0, total);
+      _start = (end - maximumCount).clamp(_earliest, _end);
     }
     // Pixel proximity to an edge does not imply a fixed number of rows.
     // Keep the newest visible row even when a tall bubble spans the overlap.
@@ -107,10 +147,9 @@ final class RoomTimelineViewport<T> {
 
   void later({String? retainEventId}) {
     final previousStart = _start;
-    final previousEnd = (_start + _count).clamp(0, total);
+    final previousEnd = (_start + _count).clamp(_earliest, _end);
     _count = maximumCount;
-    _start =
-        (_start + maximumCount ~/ 2).clamp(0, (total - _count).clamp(0, total));
+    _start = (_start + maximumCount ~/ 2).clamp(_earliest, _latestStart);
     final retained = _indices[retainEventId];
     if (retained != null &&
         retained >= previousStart &&
@@ -118,7 +157,12 @@ final class RoomTimelineViewport<T> {
         retained < _start) {
       _start = retained;
     }
-    _latest = _start + _count >= total;
+    _latest = _end == total && _start + _count >= total;
+    if (_latest) {
+      _locatedId = null;
+      _selectSection();
+      _start = _latestStart;
+    }
     _remember();
   }
 
@@ -161,7 +205,7 @@ final class RoomTimelineViewport<T> {
   List<RoomMessageViewModel> snapshot() {
     final next = <RoomMessageViewModel>[];
     final old = {for (final message in _models) message.id: message};
-    for (var i = _start; i < (_start + _count).clamp(0, total); i++) {
+    for (var i = _start; i < (_start + _count).clamp(_earliest, _end); i++) {
       final model = project(_source[i]);
       final before = old[model.id];
       next.add(

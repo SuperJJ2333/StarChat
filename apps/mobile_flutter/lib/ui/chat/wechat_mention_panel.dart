@@ -1,6 +1,7 @@
 import 'package:flutter/cupertino.dart';
 
 import '../../features/contacts/member_directory_service.dart';
+import '../../features/contacts/member_selection_list.dart';
 import '../../features/contacts/user_identity.dart';
 import '../foundation/wechat_tokens.dart';
 import '../components/user_avatar.dart';
@@ -132,21 +133,10 @@ final class _WeChatMentionPanelState extends State<WeChatMentionPanel> {
       child: SafeArea(
         top: false,
         child: Column(children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
-            child: CupertinoTextField(
-              key: const Key('mention-search'),
+          MemberSelectionSearch(
+              fieldKey: const Key('mention-search'),
               controller: search,
-              placeholder: '搜索',
-              onChanged: (_) => setState(() {}),
-              style: const TextStyle(fontSize: 14),
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-              decoration: BoxDecoration(
-                color: WeChatColors.chatPageBackground,
-                borderRadius: BorderRadius.circular(WeChatRadius.control),
-              ),
-            ),
-          ),
+              onChanged: (_) => setState(() {})),
           Expanded(
             child: ListView(
               children: [
@@ -183,56 +173,24 @@ final class _WeChatMentionPanelState extends State<WeChatMentionPanel> {
 
   Widget _tile(MentionOption option, {required Key key}) {
     final showNickname = !option.isAll && option.hasRemark;
-    return CupertinoButton(
+    return MemberSelectionRow(
       key: key,
-      padding: EdgeInsets.zero,
-      onPressed: () => widget.onSelect(option),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-        child: Row(children: [
-          if (option.isAll)
-            const SizedBox(
-                width: 36,
-                height: 36,
-                child: Icon(CupertinoIcons.person_2_fill,
-                    color: WeChatColors.brandPrimary))
-          else
-            widget.avatarBuilder?.call(context, option) ??
-                UserAvatar(
+      avatar: option.isAll
+          ? const Icon(CupertinoIcons.person_2_fill,
+              color: WeChatColors.brandPrimary)
+          : widget.avatarBuilder?.call(context, option) ??
+              UserAvatar(
                   nickname: option.primaryName,
                   fallbackSeed: option.id,
                   diagnosticSource: 'mention-picker',
-                  size: 36,
-                ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  option.primaryName,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 16,
-                    color: WeChatColors.resolveTextPrimary(context),
-                  ),
-                ),
-                if (showNickname)
-                  Text(
-                    '昵称：${option.nickname}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      color: WeChatColors.textSecondary,
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        ]),
-      ),
+                  size: WeChatDimensions.contactAvatar),
+      title: option.primaryName,
+      subtitle: showNickname
+          ? Text('昵称：${option.nickname}',
+              style: const TextStyle(
+                  fontSize: 12, color: WeChatColors.textSecondary))
+          : null,
+      onTap: () => widget.onSelect(option),
     );
   }
 }

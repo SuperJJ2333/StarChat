@@ -1,7 +1,8 @@
 import 'package:flutter/cupertino.dart';
 
 import '../../ui/components/user_avatar.dart';
-import '../../ui/foundation/wechat_tokens.dart';
+import '../contacts/member_directory_service.dart';
+import '../contacts/member_selection_list.dart';
 import 'matrix_user_avatar.dart';
 
 /// A member from the current joined Matrix room snapshot plus an optional,
@@ -37,7 +38,7 @@ final class GroupMemberIdentity {
 
 /// Shared, joined-members-only presentation for group transfer and exclusive
 /// red-packet recipients. It never owns or loads a full contacts directory.
-final class GroupMemberPicker extends StatefulWidget {
+final class GroupMemberPicker extends StatelessWidget {
   const GroupMemberPicker({
     super.key,
     required this.title,
@@ -87,80 +88,37 @@ final class GroupMemberPicker extends StatefulWidget {
       );
 
   @override
-  State<GroupMemberPicker> createState() => _GroupMemberPickerState();
-}
-
-final class _GroupMemberPickerState extends State<GroupMemberPicker> {
-  final _query = TextEditingController();
-
-  @override
-  void dispose() {
-    _query.dispose();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final query = _query.text.trim().toLowerCase();
-    final members = query.isEmpty
-        ? widget.members
-        : widget.members
-            .where((member) =>
-                member.displayName.toLowerCase().contains(query) ||
-                member.matrixUserId.toLowerCase().contains(query))
-            .toList(growable: false);
+    final byId = {for (final member in members) member.matrixUserId: member};
     return Column(children: [
-      Padding(
-          padding: const EdgeInsets.fromLTRB(12, 12, 12, 6),
-          child: Text(widget.title,
-              style:
-                  const TextStyle(fontSize: 15, fontWeight: FontWeight.w600))),
-      Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: CupertinoSearchTextField(
-              key: const Key('group-member-picker-search'),
-              controller: _query,
-              placeholder: '搜索成员',
-              onChanged: (_) => setState(() {}))),
-      if (members.isEmpty)
-        Expanded(
-            child: Center(
-                child: Text(
-                    widget.members.isEmpty ? '群成员尚未加载，请稍后再试' : '没有匹配的群成员',
-                    style: const TextStyle(color: WeChatColors.textSecondary))))
-      else
-        Expanded(
-            child: ListView.builder(
-          key: Key('${widget.itemKeyPrefix}-list'),
-          itemCount: members.length,
-          itemBuilder: (context, index) {
-            final member = members[index];
-            return CupertinoButton(
-              key: Key('${widget.itemKeyPrefix}-${member.matrixUserId}'),
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              onPressed: () => widget.onSelected?.call(member),
-              child: Row(children: [
-                GroupMemberAvatar(
-                    member: member,
-                    avatarMedia: widget.avatarMedia,
-                    avatarCacheKey:
-                        widget.avatarCacheKeyForMember?.call(member)),
-                const SizedBox(width: 12),
-                Expanded(
-                    child: Text(member.displayName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 16))),
-                if (widget.selectedMatrixUserId == member.matrixUserId)
-                  const Icon(CupertinoIcons.check_mark,
-                      size: 16, color: WeChatColors.brandPrimary),
-              ]),
-            );
-          },
-        )),
+      Expanded(
+          child: MemberSelectionList(
+        header: Padding(
+            padding: const EdgeInsets.only(top: 12),
+            child: Text(title,
+                style: const TextStyle(
+                    fontSize: 15, fontWeight: FontWeight.w600))),
+        entries: [
+          for (final m in members)
+            MemberDirectoryEntry(
+                userId: m.matrixUserId,
+                nickname: m.displayName,
+                username: m.matrixUserId)
+        ],
+        selectedIds: {if (selectedMatrixUserId != null) selectedMatrixUserId!},
+        searchKey: const Key('group-member-picker-search'),
+        placeholder: '搜索成员',
+        emptyText: members.isEmpty ? '群成员尚未加载，请稍后再试' : '没有匹配的群成员',
+        listKey: Key('$itemKeyPrefix-list'),
+        rowKey: (e) => Key('$itemKeyPrefix-${e.userId}'),
+        avatarBuilder: (e) => GroupMemberAvatar(
+            member: byId[e.userId]!,
+            avatarMedia: avatarMedia,
+            avatarCacheKey: avatarCacheKeyForMember?.call(byId[e.userId]!)),
+        onTap: onSelected == null ? null : (e) => onSelected!(byId[e.userId]!),
+      )),
       CupertinoButton(
-          onPressed: () => Navigator.maybePop(context),
-          child: const Text('取消')),
+          onPressed: () => Navigator.maybePop(context), child: const Text('取消'))
     ]);
   }
 }

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:matrix/src/database/database_api.dart';
 import 'package:matrix/src/database/sqflite_box.dart';
+import 'package:matrix/src/database/timeline_maintenance_task.dart';
 
 /// Search ordering is independent of continuous chat fragments. Known timestamps
 /// sort newest first; unknown timestamps form a stable final segment. Every
@@ -14,8 +15,9 @@ class RetainedSearchStore {
   static const states = 'matrix_retained_search_state';
   static const rows = 'matrix_retained_search_rows';
   static const tuple = '(bucket,sort_ts,event_id,row_id)';
-  final _preparing = <String, Future<void>>{};
+  final _preparing = <String, TimelineMaintenanceTask>{};
   final _ready = <String>{};
+  bool hasPrepared(String roomId) => _ready.contains(roomId);
   final _leases = <_SearchSnapshot>{};
   final _collecting = <String, Future<void>>{};
   final _roomGeneration = <String, int>{};
@@ -99,18 +101,20 @@ class RetainedSearchStore {
           () => upsert(room, entry, deleted: deleted, migration: migration));
       return;
     }
+    if (migration) {
+      _migratePage(room, [
+        TimelineSearchEntry(entry.eventId, entry.originServerTs,
+            isSent: !deleted)
+      ]);
+      return;
+    }
     batch.rawInsert(
         'INSERT OR IGNORE INTO $states(room_id,revision,item_count,ready) VALUES (?,0,0,0)',
         [room]);
     final bucket = entry.originServerTs == null ? 1 : 0;
     final stamp = -(entry.originServerTs ?? 0), dead = deleted ? 1 : 0;
-    // A stale backfill may only fill absent metadata or promote an unknown
-    // timestamp. An explicit deletion tombstone always wins over backfill.
-    final canReplace = migration
-        ? 'deleted=0 AND (?=1 OR (bucket=1 AND ?=0))'
-        : '(bucket!=? OR sort_ts!=? OR deleted!=?)';
-    final replacementArgs =
-        migration ? <Object?>[dead, bucket] : <Object?>[bucket, stamp, dead];
+    const canReplace = '(bucket!=? OR sort_ts!=? OR deleted!=?)';
+    final replacementArgs = [bucket, stamp, dead];
     batch.rawUpdate(
         'UPDATE $states SET revision=revision+1,item_count=item_count-'
         '(SELECT COUNT(*) FROM $rows WHERE room_id=? AND event_id=? AND valid_to IS NULL '
@@ -132,6 +136,74 @@ class RetainedSearchStore {
 
   Future<void> remove(String room, String id) =>
       upsert(room, TimelineSearchEntry(id, null), deleted: true);
+
+  /// A migration page commits atomically. Its changes can share one MVCC
+  /// revision while existing snapshot readers retain their previous rows.
+  void _migratePage(String room, Iterable<TimelineSearchEntry> entries) {
+    final unique = <String, TimelineSearchEntry>{};
+    for (final row in entries) {
+      final previous = unique[row.eventId];
+      if (previous == null ||
+          (previous.isSent &&
+              (!row.isSent || previous.originServerTs == null))) {
+        unique[row.eventId] = row;
+      }
+    }
+    if (unique.isEmpty) return;
+    final batch = collection.timelineBatch!;
+    batch.rawInsert(
+        'INSERT INTO $states(room_id,revision,item_count,ready) VALUES (?,1,0,0) '
+        'ON CONFLICT(room_id) DO UPDATE SET revision=revision+1',
+        [room]);
+
+    final sent = unique.values.where((row) => row.isSent).toList();
+    final unsent = unique.values.where((row) => !row.isSent).toList();
+    void retire(Iterable<TimelineSearchEntry> rowsToRetire,
+        {required bool unknownOnly}) {
+      final ids = rowsToRetire.map((row) => row.eventId).toList();
+      if (ids.isEmpty) return;
+      batch.rawUpdate(
+          'UPDATE $rows SET valid_to=(SELECT revision FROM $states WHERE room_id=?) '
+          'WHERE room_id=? AND valid_to IS NULL AND deleted=0 '
+          '${unknownOnly ? 'AND bucket=1 ' : ''}'
+          'AND event_id IN (${List.filled(ids.length, '?').join(',')})',
+          [room, room, ...ids]);
+      batch.rawUpdate(
+          'UPDATE $states SET item_count=item_count-changes() WHERE room_id=?',
+          [room]);
+    }
+
+    // Keep confirmed native timestamps and deletion tombstones. A missing
+    // timestamp can be promoted, and unsent events must leave the live count.
+    retire(sent.where((row) => row.originServerTs != null), unknownOnly: true);
+    retire(unsent, unknownOnly: false);
+    void insertMissing(List<TimelineSearchEntry> page,
+        {required bool deleted}) {
+      if (page.isEmpty) return;
+      // At most 256 (id, timestamp) pairs, below the legacy SQLite bind limit.
+      final values = List.filled(page.length, '(?,?)').join(',');
+      batch.rawInsert(
+          'WITH incoming(id,ts) AS (VALUES $values) '
+          'INSERT INTO $rows(room_id,event_id,bucket,sort_ts,valid_from,deleted) '
+          'SELECT s.room_id,i.id,i.ts IS NULL,-coalesce(i.ts,0),s.revision,? '
+          'FROM incoming i JOIN $states s ON s.room_id=? WHERE NOT EXISTS '
+          '(SELECT 1 FROM $rows r WHERE r.room_id=s.room_id AND r.event_id=i.id AND r.valid_to IS NULL)',
+          [
+            for (final entry in page) ...[entry.eventId, entry.originServerTs],
+            deleted ? 1 : 0,
+            room
+          ]);
+      if (!deleted) {
+        batch.rawUpdate(
+            'UPDATE $states SET item_count=item_count+changes() WHERE room_id=?',
+            [room]);
+      }
+    }
+
+    insertMissing(sent, deleted: false);
+    insertMissing(unsent, deleted: true);
+  }
+
   Future<void> prepare(
       String room, Future<TimelineIdSnapshot> Function() current,
       {Stream<List<String>> Function()? legacy}) {
@@ -142,11 +214,13 @@ class RetainedSearchStore {
       throw StateError(
           'Retained search requires preflight outside transaction');
     }
-    return _preparing.putIfAbsent(
+    final task = _preparing.putIfAbsent(
         room,
-        () => _prepare(room, current, legacy).whenComplete(() {
-              unawaited(_preparing.remove(room));
-            }));
+        () => TimelineMaintenanceTask(
+                _prepare(room, current, legacy).whenComplete(() {
+              _preparing.remove(room);
+            })));
+    return task.result();
   }
 
   Future<void> _prepare(
@@ -201,21 +275,36 @@ class RetainedSearchStore {
         await Future<void>.delayed(Duration.zero);
       }
     }
-    // Missing payloads remain represented and retryable. Body backfill below
-    // covers all other retained epochs and independently recovered events.
     final seed = await current();
     seed.dispose();
+    // Bodies also cover independent recoveries and archived epochs. Seed them
+    // first so intact legacy rows need no temporary version or later GC.
+    final after =
+        initial.isEmpty ? null : initial.single['after_id'] as String?;
+    await for (final page
+        in reader?.call(room, after) ?? _fallback(room, after)) {
+      check();
+      if (page.isEmpty || page.length > 256) {
+        throw StateError('Invalid retained search page');
+      }
+      await collection.transaction(() async {
+        check();
+        _migratePage(room, page);
+        collection.timelineBatch!.rawUpdate(
+            'UPDATE $states SET after_id=? WHERE room_id=?',
+            [page.last.eventId, room]);
+      });
+      await Future<void>.delayed(Duration.zero);
+    }
     // Limited sync can replace an unmigrated fragment before first search.
     // Keep its missing-payload IDs retryable without making sync wait for the
-    // whole legacy copy. Body backfill below enriches these placeholders.
+    // whole legacy copy. Missing bodies remain retryable.
     if (legacy != null) {
       await for (final page in legacy()) {
         check();
         await collection.transaction(() async {
           check();
-          for (final id in page) {
-            await upsert(room, TimelineSearchEntry(id, null), migration: true);
-          }
+          _migratePage(room, page.map((id) => TimelineSearchEntry(id, null)));
         });
         await Future<void>.delayed(Duration.zero);
       }
@@ -247,35 +336,14 @@ class RetainedSearchStore {
         final eligible = complete.map((row) => row['epoch']).toSet();
         await collection.transaction(() async {
           check();
-          for (final row in page) {
-            if (eligible.contains(row['epoch'])) {
-              await upsert(
-                  room, TimelineSearchEntry(row['event_id'] as String, null),
-                  migration: true);
-            }
-          }
+          _migratePage(room, [
+            for (final row in page)
+              if (eligible.contains(row['epoch']))
+                TimelineSearchEntry(row['event_id'] as String, null)
+          ]);
         });
         await Future<void>.delayed(Duration.zero);
       }
-    }
-    final after =
-        initial.isEmpty ? null : initial.single['after_id'] as String?;
-    await for (final page
-        in reader?.call(room, after) ?? _fallback(room, after)) {
-      check();
-      if (page.isEmpty || page.length > 256) {
-        throw StateError('Invalid retained search page');
-      }
-      await collection.transaction(() async {
-        check();
-        for (final entry in page) {
-          await upsert(room, entry, migration: true);
-        }
-        collection.timelineBatch!.rawUpdate(
-            'UPDATE $states SET after_id=? WHERE room_id=?',
-            [page.last.eventId, room]);
-      });
-      await Future<void>.delayed(Duration.zero);
     }
     await collection.transaction(() async {
       check();
@@ -349,12 +417,11 @@ class RetainedSearchStore {
       });
   void scheduleGarbage(String room) {
     if (_closed || !_ready.contains(room)) return;
-    final task = _collecting.putIfAbsent(
+    _collecting.putIfAbsent(
         room,
-        () => _collect(room).whenComplete(() {
+        () => _observeMaintenance(_collect(room)).whenComplete(() {
               unawaited(_collecting.remove(room));
             }));
-    unawaited(_observeMaintenance(task));
   }
 
   Future<void> _collect(String room) async {
@@ -411,9 +478,8 @@ class RetainedSearchStore {
     for (final lease in _leases.toList()) {
       lease.dispose();
     }
-    await Future.wait(
-        _preparing.values.map((f) => f.catchError((Object _) {})));
-    await Future.wait(_collecting.values.toList().map(_observeMaintenance));
+    await Future.wait(_preparing.values.map((task) => task.settled));
+    await Future.wait(_collecting.values);
     _reportMaintenanceFailure();
   }
 }

@@ -76,6 +76,9 @@ final class RegistrationStatusReceipt {
 }
 
 abstract interface class RegistrationGateway {
+  /// Used for the field hint. The server checks its current policy on submission.
+  Future<bool?> fetchRegistrationInvitationRequired();
+
   /// 校验注册邀请码（统一邀请码体系）：200 → 结果对象
   /// （READY/INVALID/EXPIRED/EXHAUSTED）；网络/服务端故障抛异常，
   /// 由调用方映射为可重试状态。

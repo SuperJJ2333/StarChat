@@ -13,6 +13,7 @@ final class ContactSummary {
     this.momentsPermission = 'DEFAULT',
     this.tags = const [],
     this.starred = false,
+    this.supportChatPinned = false,
     this.lastSeenAt,
     this.lastSeenKnown = false,
   });
@@ -31,6 +32,7 @@ final class ContactSummary {
             .map((value) => value.toString())
             .toList(growable: false),
         starred: json['starred'] == true,
+        supportChatPinned: json['support_chat_pinned'] == true,
         lastSeenAt: DateTime.tryParse(json['last_seen_at']?.toString() ?? ''),
         lastSeenKnown: json.containsKey('last_seen_at'),
       );
@@ -46,6 +48,7 @@ final class ContactSummary {
   final String momentsPermission;
   final List<String> tags;
   final bool starred;
+  final bool supportChatPinned;
 
   /// 该好友最近一次使用 App 的时间（服务端设备 last_seen_at 最大值）；
   /// null 表示暂无记录。仅好友资料页在线状态栏使用。
@@ -93,6 +96,7 @@ final class ContactSummary {
         momentsPermission: momentsPermission,
         tags: tags,
         starred: starred,
+        supportChatPinned: supportChatPinned,
         lastSeenAt: clearLastSeen ? lastSeenAt : lastSeenAt ?? this.lastSeenAt,
         lastSeenKnown: lastSeenKnown ?? this.lastSeenKnown,
       );
@@ -109,6 +113,7 @@ final class ContactSummary {
         momentsPermission: momentsPermission,
         tags: tags,
         starred: starred,
+        supportChatPinned: supportChatPinned,
         lastSeenAt: lastSeenAt,
         lastSeenKnown: lastSeenKnown,
       );
@@ -145,6 +150,7 @@ final class ContactDetails {
     this.momentsPermission = 'DEFAULT',
     this.tags = const [],
     this.starred = false,
+    this.supportChatPinned = false,
     this.lastSeenAt,
     this.lastSeenKnown = false,
   });
@@ -160,6 +166,7 @@ final class ContactDetails {
   final String momentsPermission;
   final List<String> tags;
   final bool starred;
+  final bool supportChatPinned;
 
   /// 好友最近一次使用 App 的时间（同 [ContactSummary.lastSeenAt]）。
   final DateTime? lastSeenAt;
@@ -195,6 +202,7 @@ final class ContactDetails {
         momentsPermission: momentsPermission,
         tags: List.unmodifiable(tags),
         starred: starred,
+        supportChatPinned: supportChatPinned,
         lastSeenAt: lastSeenAt,
         lastSeenKnown: lastSeenKnown,
       );
@@ -220,6 +228,7 @@ final class ContactDetails {
         momentsPermission: momentsPermission ?? this.momentsPermission,
         tags: tags ?? this.tags,
         starred: starred,
+        supportChatPinned: supportChatPinned,
         lastSeenAt: clearLastSeen ? lastSeenAt : lastSeenAt ?? this.lastSeenAt,
         lastSeenKnown: lastSeenKnown ?? this.lastSeenKnown,
       );

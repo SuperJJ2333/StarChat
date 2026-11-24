@@ -235,6 +235,11 @@ final class MatrixSyncWatchdog {
         _hasConnected = true;
         _lastHealthySyncAt = _clock();
         _setStatus(MatrixConnectionStatus.connected);
+      } else if (!_hasConnected &&
+          !_transportOffline &&
+          _processingSyncResponse &&
+          connectionStatus.value == MatrixConnectionStatus.serviceUnavailable) {
+        _setStatus(MatrixConnectionStatus.connecting);
       } else if (update.status == SyncStatus.error &&
           connectionStatus.value != MatrixConnectionStatus.offline) {
         _setStatus(MatrixConnectionStatus.serviceUnavailable);

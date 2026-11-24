@@ -17,6 +17,7 @@ import 'profile_repository.dart';
 import 'chat_history_search.dart';
 import 'matrix_user_avatar.dart';
 import '../contacts/member_directory_service.dart';
+import '../contacts/member_selection_list.dart';
 import '../../ui/components/wechat_date_picker.dart';
 import '../../ui/notification/conversation_notification_mode_tile.dart';
 import '../../ui/motion/motion_page_route.dart';
@@ -28,6 +29,39 @@ String _resolvedMemberName(ProfileRepository? cache, GroupChatMember member) =>
             matrixUserId: member.matrixUserId, displayName: member.displayName)
         .displayName ??
     member.displayName;
+
+Widget _groupSelection({
+  required Iterable<GroupChatMember> members,
+  required ProfileRepository? cache,
+  required Set<String> selected,
+  required ValueChanged<GroupChatMember>? onTap,
+  Widget? header,
+  Key? searchKey,
+  String emptyText = '未找到群成员',
+  AvatarMediaCapability? media,
+}) {
+  final byId = {for (final m in members) m.matrixUserId: m};
+  return MemberSelectionList(
+    header: header,
+    searchKey: searchKey,
+    emptyText: emptyText,
+    selectedIds: selected,
+    entries: [
+      for (final m in byId.values)
+        MemberDirectoryEntry(
+          userId: m.matrixUserId,
+          remark: cache?.contactsByMatrixId[m.matrixUserId]?.remark,
+          nickname: cache?.contactsByMatrixId[m.matrixUserId]?.nickname ??
+              m.displayName,
+          username: cache?.contactsByMatrixId[m.matrixUserId]?.username ??
+              localPart(m.matrixUserId),
+        )
+    ],
+    avatarBuilder: (e) => _memberAvatar(cache, byId[e.userId]!,
+        size: WeChatDimensions.contactAvatar, media: media),
+    onTap: onTap == null ? null : (e) => onTap(byId[e.userId]!),
+  );
+}
 
 Widget _memberAvatar(ProfileRepository? cache, GroupChatMember member,
     {double size = 40, AvatarMediaCapability? media}) {
@@ -594,34 +628,17 @@ final class _FollowedGroupMemberPickerPageState
         ),
       ),
       child: SafeArea(
-        child: ListView(children: [
-          const Padding(
-            padding: EdgeInsets.all(16),
-            child: Text(
-              '最多可关注 4 位群成员',
-              style: TextStyle(color: WeChatColors.textSecondary),
-            ),
-          ),
-          for (final member in snapshot.members)
-            WeChatListTile(
-              leading: _memberAvatar(widget.identityCache, member),
-              title: Text(_resolvedMemberName(widget.identityCache, member)),
-              trailing: Icon(
-                selected.contains(member.matrixUserId)
-                    ? CupertinoIcons.check_mark_circled_solid
-                    : CupertinoIcons.circle,
-                color: selected.contains(member.matrixUserId)
-                    ? WeChatColors.brandPrimary
-                    : WeChatColors.textTertiary,
-              ),
-              onTap: () => setState(() {
-                if (!selected.remove(member.matrixUserId) &&
-                    selected.length < 4) {
-                  selected.add(member.matrixUserId);
-                }
-              }),
-            ),
-        ]),
+        child: _groupSelection(
+            members: snapshot.members,
+            cache: widget.identityCache,
+            selected: selected,
+            header: const Padding(
+                padding: EdgeInsets.all(16), child: Text('最多可关注 4 位群成员')),
+            onTap: (m) => setState(() {
+                  if (!selected.remove(m.matrixUserId) && selected.length < 4) {
+                    selected.add(m.matrixUserId);
+                  }
+                })),
       ),
     );
   }
@@ -742,6 +759,10 @@ final class GroupManagementPage extends StatelessWidget {
               const Padding(
                   padding: EdgeInsets.all(16), child: Text('仅群主或管理员可管理群聊')),
             if (snapshot.canManage) ...[
+              WeChatListTile(
+                  title: const Text('成员禁言'),
+                  trailing: const CupertinoListTileChevron(),
+                  onTap: busy ? null : () => _mute(context, snapshot)),
               _setting(
                   '二维码进群', snapshot.qrJoinEnabled, 'qr_join_enabled', !busy),
               _setting('进群需要群主/群管理员确认', snapshot.joinApprovalRequired,
@@ -773,6 +794,53 @@ final class GroupManagementPage extends StatelessWidget {
           ])),
         );
       });
+  Future<void> _mute(
+      BuildContext context, GroupChatInfoSnapshot snapshot) async {
+    final members = snapshot.members
+        .where((member) =>
+            member.matrixUserId != snapshot.ownerId &&
+            member.matrixUserId != snapshot.currentUserId &&
+            (snapshot.isOwner ||
+                !snapshot.adminIds.contains(member.matrixUserId)))
+        .toList();
+    final member = await Navigator.push<GroupChatMember>(
+        context,
+        MotionPageRoute(
+          builder: (context) => WeChatPageScaffold.navigation(
+            navigationBar: const CupertinoNavigationBar(middle: Text('选择禁言成员')),
+            child: SafeArea(
+                child: _groupSelection(
+                    members: members,
+                    cache: identityCache,
+                    media: avatarMedia,
+                    selected: const {},
+                    emptyText: '暂无可禁言成员',
+                    onTap: (member) => Navigator.pop(context, member))),
+          ),
+        ));
+    if (member == null || !context.mounted) return;
+    final seconds = await showCupertinoModalPopup<int>(
+        context: context,
+        builder: (context) => CupertinoActionSheet(
+              title: Text('将${member.displayName}禁言'),
+              actions: [
+                for (final entry in groupMuteDurations.entries)
+                  CupertinoActionSheetAction(
+                      onPressed: () => Navigator.pop(context, entry.key),
+                      child: Text(entry.value))
+              ],
+              cancelButton: CupertinoActionSheetAction(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('取消')),
+            ));
+    if (seconds == null || !context.mounted) return;
+    await controller.muteMember(member.matrixUserId, seconds);
+    if (context.mounted &&
+        controller.state.status == GroupChatInfoStatus.ready) {
+      showWeChatToast(context, '已禁言${groupMuteDurations[seconds]}');
+    }
+  }
+
   Widget _setting(String label, bool value, String key, bool enabled) =>
       WeChatListTile(
           title: Text(label),
@@ -835,7 +903,6 @@ final class _GroupRolePickerState extends State<_GroupRolePicker> {
   late final selected = widget.transfer
       ? <String>{}
       : widget.controller.state.snapshot!.adminIds.toSet();
-  String query = '';
   bool busy = false;
   bool completionHandled = false;
   @override
@@ -925,21 +992,6 @@ final class _GroupRolePickerState extends State<_GroupRolePicker> {
             member.isJoined && member.matrixUserId != snapshot.ownerId)
         .toList(growable: false);
     final byId = {for (final member in eligible) member.matrixUserId: member};
-    final entries = [
-      for (final member in eligible)
-        MemberDirectoryEntry(
-          userId: member.matrixUserId,
-          remark: widget
-              .identityCache?.contactsByMatrixId[member.matrixUserId]?.remark,
-          nickname: widget.identityCache
-                  ?.contactsByMatrixId[member.matrixUserId]?.nickname ??
-              member.displayName,
-          username: widget.identityCache
-                  ?.contactsByMatrixId[member.matrixUserId]?.username ??
-              localPart(member.matrixUserId),
-        ),
-    ];
-    final filtered = sortAndFilterMemberEntries(entries, query);
     final validTransferSelection =
         selected.length == 1 && byId.containsKey(selected.single);
     return WeChatPageScaffold.navigation(
@@ -958,72 +1010,58 @@ final class _GroupRolePickerState extends State<_GroupRolePicker> {
                     : _save,
                 child: const Text('完成'))),
         child: SafeArea(
-            child: ListView(children: [
-          if (widget.controller.state.status == GroupChatInfoStatus.failed)
-            Padding(
-                padding: const EdgeInsets.all(16),
-                child: Text(widget.controller.state.message!,
-                    style: const TextStyle(color: WeChatColors.danger))),
-          if (widget.transfer &&
-              widget.controller.ownershipTransfer != null &&
-              widget.controller.ownershipTransfer?['stage'] != 'COMPLETED')
-            Container(
-                key: const Key('group-transfer-status'),
-                margin: const EdgeInsets.all(16),
-                padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(
-                    color: WeChatColors.elevatedSurface(context),
-                    borderRadius: BorderRadius.circular(12)),
-                child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(widget.controller.ownershipTransferMessage,
-                          style: TextStyle(
-                              color: WeChatColors.resolveTextPrimary(context))),
-                      const SizedBox(height: 8),
-                      CupertinoButton(
-                          padding: EdgeInsets.zero,
-                          onPressed: widget.controller.state.status ==
-                                  GroupChatInfoStatus.saving
-                              ? null
-                              : _refreshPendingStatus,
-                          child: const Text('刷新状态')),
-                    ])),
-          Padding(
-            padding: const EdgeInsets.all(12),
-            child: CupertinoSearchTextField(
-              key: const Key('group-role-search'),
-              placeholder: '搜索群成员',
-              onChanged: (value) => setState(() => query = value),
-            ),
-          ),
-          if (filtered.isEmpty)
-            const Padding(
-              padding: EdgeInsets.all(16),
-              child: Center(child: Text('未找到群成员')),
-            ),
-          for (final entry in filtered)
-            WeChatListTile(
-                leading: _memberAvatar(
-                    widget.identityCache, byId[entry.userId]!,
-                    size: WeChatDimensions.contactAvatar,
-                    media: widget.avatarMedia),
-                leadingSize: WeChatDimensions.contactAvatar,
-                title: Text(entry.displayName),
-                trailing: Icon(selected.contains(entry.userId)
-                    ? CupertinoIcons.check_mark_circled_solid
-                    : CupertinoIcons.circle),
+            child: _groupSelection(
+                members: eligible,
+                cache: widget.identityCache,
+                media: widget.avatarMedia,
+                selected: selected,
+                searchKey: const Key('group-role-search'),
+                header: Column(children: [
+                  if (widget.controller.state.status ==
+                      GroupChatInfoStatus.failed)
+                    Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Text(widget.controller.state.message!,
+                            style:
+                                const TextStyle(color: WeChatColors.danger))),
+                  if (widget.transfer &&
+                      widget.controller.ownershipTransfer != null &&
+                      widget.controller.ownershipTransfer?['stage'] !=
+                          'COMPLETED')
+                    Container(
+                        key: const Key('group-transfer-status'),
+                        margin: const EdgeInsets.all(16),
+                        padding: const EdgeInsets.all(16),
+                        decoration: BoxDecoration(
+                            color: WeChatColors.elevatedSurface(context),
+                            borderRadius: BorderRadius.circular(12)),
+                        child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(widget.controller.ownershipTransferMessage,
+                                  style: TextStyle(
+                                      color: WeChatColors.resolveTextPrimary(
+                                          context))),
+                              const SizedBox(height: 8),
+                              CupertinoButton(
+                                  padding: EdgeInsets.zero,
+                                  onPressed: widget.controller.state.status ==
+                                          GroupChatInfoStatus.saving
+                                      ? null
+                                      : _refreshPendingStatus,
+                                  child: const Text('刷新状态')),
+                            ])),
+                ]),
                 onTap: busy ||
                         (widget.transfer &&
                             widget.controller.ownershipTransferPending)
                     ? null
-                    : () => setState(() {
-                          final id = entry.userId;
+                    : (member) => setState(() {
+                          final id = member.matrixUserId;
                           if (selected.remove(id)) return;
                           if (widget.transfer) selected.clear();
                           if (selected.length < 3) selected.add(id);
-                        })),
-        ])));
+                        }))));
   }
 }
 
@@ -1134,18 +1172,15 @@ final class _GroupMemberRemovalPageState extends State<GroupMemberRemovalPage> {
         ),
       ),
       child: SafeArea(
-        child: ListView(children: [
-          for (final member in removable)
-            WeChatListTile(
-              title: Text(_resolvedMemberName(widget.identityCache, member)),
-              trailing: Icon(selected.contains(member.matrixUserId)
-                  ? CupertinoIcons.check_mark_circled_solid
-                  : CupertinoIcons.circle),
-              onTap: () => setState(() => selected.contains(member.matrixUserId)
-                  ? selected.remove(member.matrixUserId)
-                  : selected.add(member.matrixUserId)),
-            ),
-        ]),
+        child: _groupSelection(
+            members: removable,
+            cache: widget.identityCache,
+            selected: selected,
+            onTap: (member) => setState(() {
+                  if (!selected.remove(member.matrixUserId)) {
+                    selected.add(member.matrixUserId);
+                  }
+                })),
       ),
     );
   }
@@ -1371,6 +1406,7 @@ final class _GroupMemberPickerPageState extends State<GroupMemberPickerPage> {
           (contact) => !widget.existingMemberIds.contains(contact.matrixUserId),
         )
         .toList(growable: false);
+    final byId = {for (final c in available) c.matrixUserId: c};
     return WeChatPageScaffold.navigation(
       navigationBar: CupertinoNavigationBar(
         backgroundColor: WeChatColors.navigationBackground(context),
@@ -1384,54 +1420,36 @@ final class _GroupMemberPickerPageState extends State<GroupMemberPickerPage> {
         ),
       ),
       child: SafeArea(
-        child: ListView(
-          children: [
-            for (final contact in available)
-              WeChatListTile(
-                leading: UserAvatar(
-                  nickname: widget.identityCache
-                          ?.resolveIdentity(
-                              userId: contact.userId,
-                              nickname: contact.nickname,
-                              username: contact.username)
-                          .displayName ??
-                      contact.displayName,
-                  fallbackSeed: widget.identityCache
-                          ?.resolveIdentity(userId: contact.userId)
-                          .cacheKey ??
-                      contact.username,
-                  avatarUrl: widget.identityCache == null
-                      ? contact.avatarUrl
-                      : widget.identityCache!
-                          .resolveIdentity(
-                              userId: contact.userId,
-                              avatarUrl: contact.avatarUrl)
-                          .avatarUrl,
-                  size: 40,
-                ),
-                title: Text(widget.identityCache
-                        ?.resolveIdentity(
-                            userId: contact.userId,
-                            nickname: contact.nickname,
-                            username: contact.username)
-                        .displayName ??
-                    contact.displayName),
-                trailing: Icon(
-                  selected.contains(contact.matrixUserId)
-                      ? CupertinoIcons.check_mark_circled_solid
-                      : CupertinoIcons.circle,
-                  color: selected.contains(contact.matrixUserId)
-                      ? WeChatColors.brandPrimary
-                      : WeChatColors.textTertiary,
-                ),
-                onTap: () => setState(() {
-                  selected.contains(contact.matrixUserId)
-                      ? selected.remove(contact.matrixUserId)
-                      : selected.add(contact.matrixUserId);
-                }),
-              ),
-          ],
-        ),
+        child: MemberSelectionList(
+            entries: [
+              for (final c in available)
+                MemberDirectoryEntry(
+                    userId: c.matrixUserId,
+                    remark: widget.identityCache
+                            ?.contactsByMatrixId[c.matrixUserId]?.remark ??
+                        c.remark,
+                    nickname: c.nickname,
+                    username: c.username)
+            ],
+            selectedIds: selected,
+            placeholder: '搜索好友',
+            emptyText: '未找到好友',
+            avatarBuilder: (e) {
+              final c = byId[e.userId]!;
+              final identity = widget.identityCache
+                  ?.resolveIdentity(userId: c.userId, avatarUrl: c.avatarUrl);
+              return UserAvatar(
+                  nickname: e.displayName,
+                  fallbackSeed: identity?.cacheKey ?? c.username,
+                  avatarUrl:
+                      identity == null ? c.avatarUrl : identity.avatarUrl,
+                  size: WeChatDimensions.contactAvatar);
+            },
+            onTap: saving
+                ? null
+                : (e) => setState(() {
+                      if (!selected.remove(e.userId)) selected.add(e.userId);
+                    })),
       ),
     );
   }

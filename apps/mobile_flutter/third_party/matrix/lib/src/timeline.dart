@@ -22,6 +22,8 @@ import 'dart:convert';
 import 'package:collection/collection.dart';
 
 import 'package:matrix/matrix.dart';
+import 'package:matrix/src/database/timeline_id_store.dart'
+    show readLocalContextOlderPage;
 
 /// Represents the timeline of a room. The callback [onUpdate] will be triggered
 /// automatically. The initial
@@ -281,6 +283,76 @@ class Timeline {
     return fork;
   }
 
+  /// Open a bounded, reloadable context from one committed local fragment.
+  /// A missing neighbor or anchor leaves the server context path authoritative.
+  static Future<Timeline?> openLocalContext({
+    required Room room,
+    required String eventId,
+    required bool Function() shouldContinue,
+    required void Function() onUpdate,
+  }) async {
+    final database = room.client.database;
+    if (database is! MatrixSdkDatabase || database.database == null) {
+      return null;
+    }
+    final generation = room.historyGeneration;
+    bool active() =>
+        shouldContinue() &&
+        generation == room.historyGeneration &&
+        room.membership == Membership.join;
+    if (!active()) return null;
+    TimelineIdSnapshot? older, newer;
+    try {
+      older =
+          await database.openTimelineIdSnapshot(room, afterEventId: eventId);
+      if (!active()) return null;
+      newer = await older.fork(
+          afterEventId: eventId, direction: TimelineIdDirection.newer);
+      if (!active()) return null;
+      final before = await readLocalContextOlderPage(older, 12);
+      if (before.ids.isEmpty || !active()) return null;
+      final after = await newer.next(limit: 12);
+      if (after.ids.isEmpty || !active()) return null;
+      final ids = [...after.ids.reversed, eventId, ...before.ids];
+      final rows = await database.getSearchEventsByIds(room, ids);
+      if (!active() || rows.length != ids.length) return null;
+      final events = <Event>[];
+      for (var i = 0; i < rows.length; i++) {
+        final row = rows[i];
+        if (row == null ||
+            !identical(row.room, room) ||
+            row.eventId != ids[i] ||
+            !row.status.isSynced) {
+          return null;
+        }
+        events.add(row);
+      }
+      older.accept(before);
+      newer.accept(after);
+      final context = Timeline(
+          room: room,
+          persistedInitialIds: ids,
+          onUpdate: onUpdate,
+          chunk: TimelineChunk(events: events, isFragment: true))
+        .._pinnedGeneration = generation
+        .._pinnedOpened = true
+        .._pinnedHasMore = before.hasMore
+        // Another reader may clear its live token before the final page
+        // commits. Only the actual oldest event can prove the retained edge.
+        .._pinnedNeedsContext = events.last.type != EventTypes.RoomCreate
+        .._localNewerAvailable = after.hasMore
+        .._pinnedIds = older
+        .._newerIds = newer;
+      older = newer = null; // The timeline now owns both continuation handles.
+      return context;
+    } on TimelineAnchorUnavailable {
+      return null;
+    } finally {
+      older?.dispose();
+      newer?.dispose();
+    }
+  }
+
   bool get canRequestHistory {
     if (_contextOlderEvicted) return true;
     if (_pinnedGeneration != null) {
@@ -374,6 +446,9 @@ class Timeline {
         _appendPinnedEvents(page);
         _residentSavedIds.addAll(ids.ids);
         _pinnedHasMore = ids.hasMore;
+        if (events.lastOrNull?.type == EventTypes.RoomCreate) {
+          _pinnedNeedsContext = false;
+        }
         _trimResident(Direction.b);
       } finally {
         _pinnedPageIds = null;
@@ -972,6 +1047,10 @@ class Timeline {
       return;
     }
     final head = canonical.take(40).toList(growable: false);
+    final syncedHeadIds = {
+      for (final event in head)
+        if (event.status.isSynced) event.eventId
+    };
     for (final target in [this, ...?retainedFragments?.call()]) {
       if (target._pinnedDisposed ||
           !identical(target.room, room) ||
@@ -980,6 +1059,29 @@ class Timeline {
         continue;
       }
       var changed = false;
+      if (identical(target, this) && syncedHeadIds.isNotEmpty) {
+        // Display-only rows outside this verified page have no proven adjacency.
+        // The local cursor must begin at the canonical edge. Already-pinned
+        // readers, pending sends and replacements delivered by sync keep ownership.
+        for (var i = events.length - 1; i >= 0; i--) {
+          final event = events[i];
+          if (!identical(projectedEvents[event.eventId], event) ||
+              !event.status.isSynced ||
+              syncedHeadIds.contains(event.eventId)) {
+            continue;
+          }
+          events.removeAt(i);
+          _residentSavedIds.remove(event.eventId);
+          _persistedInitialIds.remove(event.eventId);
+          onRemove?.call(i);
+          changed = true;
+        }
+        if (changed) {
+          _liveOlderIds?.dispose();
+          _liveOlderIds = null;
+          _fetchedAllDatabaseEvents = false;
+        }
+      }
       for (final restored in head) {
         final index =
             target.events.indexWhere((e) => e.eventId == restored.eventId);
@@ -1037,7 +1139,9 @@ class Timeline {
       Iterable<Timeline> Function()? retainedFragments}) async {
     final generation = room.historyGeneration;
     final encryption = room.client.encryption;
-    if (!room.encrypted || !room.client.encryptionEnabled || encryption == null) {
+    if (!room.encrypted ||
+        !room.client.encryptionEnabled ||
+        encryption == null) {
       return;
     }
     bool active() =>
@@ -1048,7 +1152,8 @@ class Timeline {
         ].where((target) =>
             !target._pinnedDisposed &&
             identical(target.room, room) &&
-            (identical(target, this) || target._pinnedGeneration == generation));
+            (identical(target, this) ||
+                target._pinnedGeneration == generation));
     final changed = <Timeline>{};
     for (final original in cachedEvents) {
       if (!active()) return;

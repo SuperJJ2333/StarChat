@@ -130,13 +130,11 @@ final class RegistrationController extends ChangeNotifier {
     required String email,
     required String password,
     required String passwordConfirmation,
-    required String invitationCode,
   }) {
     final errors = <String, String>{};
     final usernameClean = username.trim();
     final nicknameClean = nickname.trim();
     final emailClean = email.trim();
-    final invitationClean = invitationCode.trim();
     if (nicknameClean.isEmpty || nicknameClean.length > 64) {
       errors['nickname'] = '用户名需填写 1-64 个字符';
     }
@@ -151,9 +149,6 @@ final class RegistrationController extends ChangeNotifier {
     }
     if (passwordConfirmation.isNotEmpty && password != passwordConfirmation) {
       errors['password_confirmation'] = '两次密码输入不一致';
-    }
-    if (invitationClean.isEmpty) {
-      errors['invitation_code'] = '请输入邀请码';
     }
     return errors;
   }
@@ -172,7 +167,6 @@ final class RegistrationController extends ChangeNotifier {
       email: email,
       password: password,
       passwordConfirmation: passwordConfirmation,
-      invitationCode: invitationCode,
     );
     if (phone != null) {
       validation.remove('email');
@@ -204,12 +198,14 @@ final class RegistrationController extends ChangeNotifier {
     }
     _set(const RegistrationState(RegistrationFlowStatus.submitting));
     try {
-      final invitationCheck =
-          await _retryNetwork(() => gateway.validateInvitation(invitationCode));
-      if (invitationCheck.state != InvitationValidationState.ready) {
-        _set(RegistrationState(RegistrationFlowStatus.failed,
-            fieldErrors: {'invitation_code': invitationCheck.message}));
-        return false;
+      final code = invitationCode.trim();
+      if (code.isNotEmpty) {
+        final check = await _retryNetwork(() => gateway.validateInvitation(code));
+        if (check.state != InvitationValidationState.ready) {
+          _set(RegistrationState(RegistrationFlowStatus.failed,
+              fieldErrors: {'invitation_code': check.message}));
+          return false;
+        }
       }
       if (phone != null && gateway is PhoneAuthGateway) {
         final receipt = await (gateway as PhoneAuthGateway).registerWithPhone(
@@ -217,7 +213,7 @@ final class RegistrationController extends ChangeNotifier {
             nickname: nickname,
             phone: phone,
             password: password,
-            invitationCode: invitationCode);
+            invitationCode: code);
         registrationPhone = phone;
         _set(RegistrationState(RegistrationFlowStatus.awaitingVerification,
             registrationSession: receipt.registrationSession));
@@ -237,7 +233,7 @@ final class RegistrationController extends ChangeNotifier {
           nickname: nickname,
           email: email,
           password: password,
-          invitationCode: invitationCode);
+          invitationCode: code);
       _cooldown.extend(receipt.resendAfterSeconds);
       _set(RegistrationState(RegistrationFlowStatus.awaitingVerification,
           registrationSession: receipt.registrationSession,
@@ -497,6 +493,7 @@ final class RegistrationController extends ChangeNotifier {
   }
 
   static Map<String, String> _fieldErrors(String code) => switch (code) {
+        'INVITATION_REQUIRED' => const {'invitation_code': '请输入邀请码'},
         'INVITATION_EXHAUSTED' =>
           const {'invitation_code': '该邀请码已达邀请上限'},
         'INVITATION_INVALID' || 'INVITATION_EXPIRED' =>

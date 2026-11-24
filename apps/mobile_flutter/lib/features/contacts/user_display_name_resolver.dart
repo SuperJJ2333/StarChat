@@ -6,6 +6,8 @@ import 'user_identity.dart';
 /// 优先级：好友备注 > 好友昵称 > Matrix displayName > username > Matrix ID。
 /// CallPage 禁止直接显示 remoteUserId——一律经本解析器。
 abstract interface class UserDisplayNameResolver {
+  UserIdentity? identityForMember(String matrixUserId, String displayName);
+
   /// 同步解析（通知/来电即时路径：好友缓存已在内存）。
   String resolveSync(String matrixUserId, {String? matrixDisplayName});
 
@@ -23,8 +25,15 @@ final class ContactBackedUserDisplayNameResolver
   ContactBackedUserDisplayNameResolver({
     required this.contactFor,
     this.warmContacts,
+    this.identityFor,
     this.timeout = const Duration(milliseconds: 800),
   });
+
+  final UserIdentity? Function(String id, String displayName)? identityFor;
+
+  @override
+  UserIdentity? identityForMember(String matrixUserId, String displayName) =>
+      identityFor?.call(matrixUserId, displayName);
 
   /// 按Matrix用户ID查好友快照（无则 null）。
   final ContactSummary? Function(String matrixUserId) contactFor;

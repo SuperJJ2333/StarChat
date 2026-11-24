@@ -290,6 +290,8 @@ final class ChatSearchQueryController {
       }
       final result = ChatSearchResultPage(
         items: dedupeByEventId(page),
+        isWindowPreview: slice?.isWindowPreview ?? false,
+        includesWindowPreview: slice?.isWindowPreview ?? false,
         nextCursor: slice == null
             ? (page.length < limit ? null : _cursorOf(page))
             : slice.nextCursor,
@@ -365,9 +367,19 @@ final class ChatSearchQueryController {
       throw StateError('Local search continuation did not advance');
     }
     final merged = dedupeByEventId([...current.items, ...more]);
+    final isWindowPreview = slice?.isWindowPreview ?? false;
+    final includesWindowPreview =
+        current.includesWindowPreview || isWindowPreview;
+    if (includesWindowPreview && current.items.isNotEmpty && more.isNotEmpty) {
+      if (compareLocalHistoryResults(current.items.last, more.first) > 0) {
+        merged.sort(compareLocalHistoryResults);
+      }
+    }
     _recordHistoryPage(trace, slice, more, nextCursor);
     return ChatSearchResultPage(
       items: merged,
+      isWindowPreview: isWindowPreview,
+      includesWindowPreview: includesWindowPreview,
       nextCursor: nextCursor,
       epoch: epoch,
       coverageIncomplete:
@@ -495,6 +507,12 @@ final class ChatSearchCursor {
   final String eventId;
 }
 
+/// The retained SQL index orders by newest timestamp, then ascending event ID.
+int compareLocalHistoryResults(ChatSearchMessage a, ChatSearchMessage b) {
+  final time = b.timestamp.compareTo(a.timestamp);
+  return time != 0 ? time : a.eventId.compareTo(b.eventId);
+}
+
 /// Explicit continuation prevents a sparse bounded scan from claiming that
 /// all history has been searched just because this batch has no matches.
 final class ChatSearchSlice {
@@ -502,6 +520,7 @@ final class ChatSearchSlice {
       {required this.items,
       required this.nextCursor,
       this.coverageIncomplete = false,
+      this.isWindowPreview = false,
       this.scannedPages = 0,
       this.scannedRows = 0});
   final List<ChatSearchMessage> items;
@@ -511,6 +530,7 @@ final class ChatSearchSlice {
   /// Logical local history pages and rows examined in this bounded slice.
   final int scannedPages;
   final int scannedRows;
+  final bool isWindowPreview;
 }
 
 final class ChatSearchResultPage {
@@ -520,6 +540,8 @@ final class ChatSearchResultPage {
     required this.epoch,
     this.stale = false,
     this.coverageIncomplete = false,
+    this.isWindowPreview = false,
+    this.includesWindowPreview = false,
   });
   final List<ChatSearchMessage> items;
   final ChatSearchCursor? nextCursor;
@@ -528,6 +550,8 @@ final class ChatSearchResultPage {
   /// 迟到的旧查询结果（调用方应丢弃，不覆盖新结果）。
   final bool stale;
   final bool coverageIncomplete;
+  final bool isWindowPreview;
+  final bool includesWindowPreview;
 }
 
 /// UI 状态变化（加载中/已加载/失败/默认空态）。

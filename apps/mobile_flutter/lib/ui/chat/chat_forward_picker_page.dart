@@ -1,3 +1,4 @@
+import '../../features/contacts/member_selection_list.dart';
 import '../../features/matrix/video_transcode.dart'
     show GroupVideoTooLargeException;
 import 'package:flutter/cupertino.dart';
@@ -157,13 +158,9 @@ final class _ChatForwardPickerPageState extends State<ChatForwardPickerPage> {
       ),
       child: SafeArea(
           child: Column(children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
-          child: CupertinoSearchTextField(
-            key: const Key('forward-picker-search'),
-            placeholder: '搜索',
-            onChanged: (value) => setState(() => query = value),
-          ),
+        MemberSelectionSearch(
+          fieldKey: const Key('forward-picker-search'),
+          onChanged: (value) => setState(() => query = value),
         ),
         Expanded(
           child: SingleChildScrollView(
@@ -327,45 +324,13 @@ final class _ChatRow extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
-  Widget build(BuildContext context) => CupertinoButton(
-        padding: EdgeInsets.zero,
-        minimumSize: Size.zero,
-        onPressed: enabled ? onTap : null,
-        child: ColoredBox(
-          color: selected && multiSelect
-              ? WeChatColors.resolve(context, WeChatColors.divider)
-                  .withValues(alpha: .4)
-              : CupertinoColors.transparent,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-            child: Row(children: [
-              _forwardAvatarSlot(candidate, 42, 'row'),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Text(
-                  candidate.isGroup && candidate.memberCount > 0
-                      ? '${candidate.title} (${candidate.memberCount}人)'
-                      : candidate.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                      fontSize: 16,
-                      color: CupertinoColors.label.resolveFrom(context)),
-                ),
-              ),
-              if (multiSelect)
-                Icon(
-                  selected
-                      ? CupertinoIcons.check_mark_circled_solid
-                      : CupertinoIcons.circle,
-                  size: 22,
-                  color: selected
-                      ? WeChatColors.brandPrimary
-                      : WeChatColors.textTertiary,
-                ),
-            ]),
-          ),
-        ),
+  Widget build(BuildContext context) => MemberSelectionRow(
+        avatar: _forwardAvatarSlot(candidate, WeChatDimensions.contactAvatar, 'row'),
+        title: candidate.isGroup && candidate.memberCount > 0
+            ? '${candidate.title} (${candidate.memberCount}人)'
+            : candidate.title,
+        selected: multiSelect ? selected : null,
+        onTap: enabled ? onTap : null,
       );
 }
 

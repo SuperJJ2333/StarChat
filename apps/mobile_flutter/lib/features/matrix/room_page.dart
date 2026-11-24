@@ -92,6 +92,7 @@ import '../../ui/chat/wechat_nudge_notice.dart';
 import '../../ui/chat/wechat_voice_bubble.dart';
 import '../../ui/chat/wechat_call_bubble.dart';
 import '../../ui/chat/wechat_video_message.dart';
+import '../../ui/chat/account_tools_panel.dart';
 import '../../ui/chat/chat_tools.dart';
 import '../../ui/components/wechat_scaffold.dart';
 import '../../ui/components/modern_action_button.dart';
@@ -1444,11 +1445,6 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
       if (!mounted) return;
       setState(() => _flashViewed = store);
     }));
-    // 聊天工具：幂等注册「统计助手」。
-    // 「当前可见会话」作用域栈（StatisticsRoomScope）**不再由页面维护**：
-    // 它属于房间打开流程，由组合根在 register/release 时统一登记与释放
-    // （AppHome._openManagedRoomRoute），避免会话状态出现第二个真相源。
-    ensureStatisticsToolRegistered();
     _bindLocalTextOutbox();
     unawaited(_trackMatrixOperation(_load()));
   }
@@ -3987,7 +3983,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
           }
         },
       )..bindMembershipChanges(
-          widget.roomLease.membershipChanges,
+          widget.roomLease.groupDetailsChanges,
           roomId: roomInfo.id,
         );
       // The account-scoped identity repository already owns hydration,
@@ -4118,20 +4114,35 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     _cancelPendingTimelineWindowShift();
     final roomRoute = ModalRoute.of(context);
     final navigator = Navigator.of(context);
-    void returnToRoom() {
-      if (roomRoute != null) navigator.popUntil((route) => route == roomRoute);
+    Future<void> returnToRoom() async {
+      if (roomRoute == null) return;
+      final leaving = <Future<dynamic>>[];
+      navigator.popUntil((route) {
+        if (route == roomRoute) return true;
+        if (route is TransitionRoute<dynamic>) leaving.add(route.completed);
+        return false;
+      });
+      await Future.wait(leaving);
     }
 
     // R5 修复：改用新 ChatSearchPage（默认空态+组合筛选+拼音成员+
     // 安全高亮+稳定分页），替换旧 GroupChatHistorySearchPage。
     var searchOpen = true;
+    String? pendingSelection;
+    void cancelSelection() {
+      if (pendingSelection == null) return;
+      pendingSelection = null;
+      controller?.cancelPendingEventLookup();
+    }
+
     RoomHistoryDayLocation? resolvedDateLocation;
     final searchResultVisibility = LocalSearchResultVisibility();
     bool searchResultHidden(
             String sourceRoomId, String eventId, DateTime timestamp) =>
-        hiddenEvents?.isEventHidden(sourceRoomId, eventId,
-            eventTimestamp: timestamp) ??
-        false;
+        !widget.roomLease.canSearchHistorySource(sourceRoomId) ||
+        (hiddenEvents?.isEventHidden(sourceRoomId, eventId,
+                eventTimestamp: timestamp) ??
+            false);
     final mediaResolver = SearchMediaResolver(
       sourceOf: searchResultVisibility.sourceRoomId,
       isActive: () => mounted && searchOpen && !widget.roomLease.canceled,
@@ -4184,6 +4195,19 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
       openIds: (sourceRoomId) => widget.roomLease
           .openLocalSearchIds(sourceRoomId, budget: searchBudget),
       readByIds: widget.roomLease.readLocalSearchByIds,
+      recentFragmentRows: widget.roomLease.recentLocalSearchRows,
+      visibleEventIds: () {
+        final timeline = _logicalTimeline;
+        final roomRows = controller?.messages ?? const <RoomMessageViewModel>[];
+        final ids = <String, List<String>>{};
+        for (final row in roomRows.reversed.take(40)) {
+          final source = timeline is RoomEventSourceCapability
+              ? (timeline as RoomEventSourceCapability).sourceRoomId(row.id)
+              : roomInfo.id;
+          if (source != null) (ids[source] ??= []).add(row.id);
+        }
+        return ids;
+      },
       snapshot: widget.roomLease.localHistorySnapshot,
       sourceRevision: () => widget.roomLease.localHistorySearchRevision,
       onResult: searchResultVisibility.remember,
@@ -4213,6 +4237,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     void closeSearch() {
       if (!searchOpen) return;
       searchOpen = false;
+      cancelSelection();
       mediaResolver.invalidate();
       controller?.cancelPendingDateLookup();
       historySearch.cancel();
@@ -4241,7 +4266,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     Navigator.push<void>(
       context,
       MotionPageRoute(
-        builder: (_) => ChatSearchPage(
+        builder: (searchContext) => ChatSearchPage(
           isGroup: isGroup,
           identityChanges: _identityCache,
           historyChanges: widget.roomLease.localHistoryChanges,
@@ -4268,11 +4293,12 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
           onCancelCalendarMonthLookup: () => controller?.cancelMonthLookup(),
           onCalendarClosed: () => controller?.cancelPendingDateLookup(),
           onSearchInvalidated: () {
+            cancelSelection();
             mediaResolver.invalidate();
             searchResultVisibility.clear();
             historySearch.cancel();
           },
-          memberEntries: memberEntries(),
+          memberEntries: const [],
           liveMemberEntries: memberEntries,
           memberAvatarBuilder: (context, entry) {
             final identity = _identityCache.resolveIdentity(
@@ -4305,17 +4331,54 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
             );
           },
           onOpenMedia: (eventId) => unawaited(openSearchMedia(eventId)),
-          onJumpToMessage: (eventId) {
-            if (!searchResultVisibility.isVisible(eventId,
-                    isHidden: searchResultHidden) ||
-                (controller?.findMessage(eventId)?.isRecalled ?? false)) {
+          onJumpToMessage: (eventId) async {
+            final sourceRoomId = searchResultVisibility.sourceRoomId(eventId);
+            final selectedLease = widget.roomLease;
+            bool current() =>
+                searchOpen &&
+                mounted &&
+                !widget.roomLease.canceled &&
+                searchContext.mounted &&
+                ModalRoute.of(searchContext)?.isCurrent == true &&
+                sourceRoomId == searchResultVisibility.sourceRoomId(eventId) &&
+                searchResultVisibility.isVisible(eventId,
+                    isHidden: searchResultHidden) &&
+                !(controller?.findMessage(eventId)?.isRecalled ?? false);
+            if (pendingSelection != null ||
+                sourceRoomId == null ||
+                !current()) {
               return;
             }
-            final sourceRoomId = searchResultVisibility.sourceRoomId(eventId);
-            if (sourceRoomId == null) return;
-            closeSearch();
-            returnToRoom();
-            unawaited(_scrollToMessage(eventId, sourceRoomId: sourceRoomId));
+            pendingSelection = eventId;
+            bool selected() => pendingSelection == eventId && current();
+            bool roomCanReveal() {
+              if (!mounted ||
+                  !identical(widget.roomLease, selectedLease) ||
+                  selectedLease.canceled ||
+                  roomRoute?.isCurrent != true) {
+                return false;
+              }
+              final target = controller?.findMessage(eventId);
+              return target != null &&
+                  !target.isRecalled &&
+                  !searchResultHidden(sourceRoomId, eventId, target.timestamp);
+            }
+            try {
+              await _scrollToMessage(eventId,
+                  sourceRoomId: sourceRoomId,
+                  roomTargetCurrent: roomCanReveal,
+                  selectionCurrent: selected, onWindowReady: () async {
+                if (!selected()) return false;
+                pendingSelection = null;
+                closeSearch();
+                // The room becomes current when pop starts. Its real viewport
+                // can resize until both the search and details overlays leave.
+                await returnToRoom();
+                return roomCanReveal();
+              });
+            } finally {
+              if (pendingSelection == eventId) pendingSelection = null;
+            }
           },
           onJumpToDate: (date) {
             final location = resolvedDateLocation;
@@ -4332,7 +4395,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
               return;
             }
             closeSearch();
-            returnToRoom();
+            unawaited(returnToRoom());
             unawaited(
                 _scrollToMessage(location.eventId, sourceRoomId: sourceRoomId));
           },
@@ -4390,20 +4453,30 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     if (mounted) setState(() {});
   }
 
-  Future<bool> _scrollToMessage(String eventId, {String? sourceRoomId}) async {
+  Future<bool> _scrollToMessage(String eventId,
+      {String? sourceRoomId,
+      bool Function()? selectionCurrent,
+      bool Function()? roomTargetCurrent,
+      Future<bool> Function()? onWindowReady}) async {
     if (_locatingMessage) return false;
     _cancelPendingTimelineWindowShift();
     final generation = _timelineScrollGeneration;
     _locatingMessage = true;
     var found = false;
+    var anchorSelected = false;
+    var pendingRoute = onWindowReady;
     Object? lookupFailure;
     try {
       if (sourceRoomId != null) {
         await widget.roomLease.hintLogicalEventSource(eventId, sourceRoomId);
-        if (!mounted || generation != _timelineScrollGeneration) return false;
       }
       while (mounted) {
+        if (generation != _timelineScrollGeneration ||
+            selectionCurrent?.call() == false) {
+          return false;
+        }
         if (await controller?.openAnchor(eventId) ?? false) {
+          anchorSelected = true;
           break;
         }
         // A direct event lookup already resolved the server context. Do not
@@ -4422,28 +4495,51 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
           break;
         }
       }
-      if (!mounted || generation != _timelineScrollGeneration) return false;
-      await WidgetsBinding.instance.endOfFrame;
-      final all = controller?.messages ?? const <RoomMessageViewModel>[];
-      final visible = hiddenEvents?.visibleItems(
-            roomInfo.id,
-            all,
-            eventId: (message) => message.id,
-            eventTimestamp: (message) => message.timestamp,
-          ) ??
-          all;
-      found = await revealLazyMessage(
-        controller: messageScrollController,
-        eventIds: visible.reversed.map((message) => message.id).toList(),
-        messageKeys: messageKeys,
-        eventId: eventId,
-        isMounted: () => mounted,
-        canContinue: () =>
-            mounted &&
-            generation == _timelineScrollGeneration &&
-            !_scrollInteractionActive(),
-      );
+      if (!mounted ||
+          generation != _timelineScrollGeneration ||
+          selectionCurrent?.call() == false) {
+        return false;
+      }
+      final loadedByPaging = controller?.supportsEventContext == false &&
+          controller?.indexOf(eventId) != null;
+      if (anchorSelected || loadedByPaging) {
+        final ready = pendingRoute;
+        if (ready != null) {
+          pendingRoute = null;
+          if (!await ready() ||
+              !mounted ||
+              generation != _timelineScrollGeneration) {
+            return false;
+          }
+        }
+        await WidgetsBinding.instance.endOfFrame;
+        final all = controller?.messages ?? const <RoomMessageViewModel>[];
+        final visible = hiddenEvents?.visibleItems(
+              roomInfo.id,
+              all,
+              eventId: (message) => message.id,
+              eventTimestamp: (message) => message.timestamp,
+            ) ??
+            all;
+        found = await revealLazyMessage(
+          controller: messageScrollController,
+          eventIds: visible.reversed.map((message) => message.id).toList(),
+          messageKeys: messageKeys,
+          eventId: eventId,
+          isMounted: () => mounted,
+          canContinue: () =>
+              mounted &&
+              generation == _timelineScrollGeneration &&
+              roomTargetCurrent?.call() != false &&
+              !_scrollInteractionActive(),
+        );
+      }
     } catch (error) {
+      if (!mounted ||
+          generation != _timelineScrollGeneration ||
+          (pendingRoute != null && selectionCurrent?.call() == false)) {
+        return false;
+      }
       lookupFailure = error;
       found = false;
     } finally {
@@ -4461,17 +4557,26 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
       // request. It is cancellation, not a user-visible "not found" result.
       if (!mounted ||
           generation != _timelineScrollGeneration ||
+          (pendingRoute == null && roomTargetCurrent?.call() == false) ||
           _scrollInteractionActive()) {
         return false;
       }
       final denied = lookupFailure is MatrixException &&
           const {'M_FORBIDDEN', 'M_UNAUTHORIZED'}
               .contains(lookupFailure.errcode);
-      _showMediaMessage(denied
+      final message = denied
           ? '无权限查看该消息'
           : lookupFailure != null
               ? '消息暂时无法定位，请稍后重试'
-              : '未找到该消息，请稍后重试');
+              : '未找到该消息，请稍后重试';
+      if (pendingRoute != null) {
+        // The search still owns its result. A transient lookup can be retried
+        // there without losing the query or returning to an unrelated bubble.
+        showWeChatToast(context, message,
+            semanticType: WeChatToastSemanticType.error);
+      } else {
+        _showMediaMessage(message);
+      }
       return false;
     }
     if (!mounted) return false;
@@ -5157,6 +5262,13 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     PerformanceMetrics.instance.increment(PerformanceCounter.messageRowBuild);
     final displayName = _senderDisplayName(message);
     final publicDisplayName = _publicSenderName(message);
+    if (message.isRecalled && message.redactedByOther) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 8),
+        child: Center(child: Text('管理员撤回了一条消息',
+            style: TextStyle(color: WeChatColors.textSecondary, fontSize: 13))),
+      );
+    }
     if (message.isRecalled) {
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 8),
@@ -5505,6 +5617,8 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
         isOwn: message.isOwn,
         sentAt: message.timestamp,
         serverNow: menuNow,
+        canModerate: !message.isOwn && isGroup &&
+            widget.roomLease.leaseForEvent(message.id).canModerateMessages,
         isFlashPhoto: message.isFlashPhoto,
       ),
     );
@@ -5691,23 +5805,20 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
         });
       case MessageAction.recall:
         final sourceLease = widget.roomLease.leaseForEvent(message.id);
-        final interaction = roomInfo.currentUserId == null
-            ? null
-            : MessageInteractionService(
-                backend: sourceLease,
-                roomId: sourceLease.roomId,
-                currentUserId: roomInfo.currentUserId!);
-        final serverNow = await sourceLease.serverNow();
-        if (interaction == null || serverNow == null) return;
-        recalledDrafts[message.id] = message.text;
-        await interaction.recall(
-          MessageInteractionEvent(
-            id: message.id,
-            senderId: message.senderId,
-            originServerTs: message.timestamp,
-          ),
-          serverNow: serverNow,
+        final actor = sourceLease.roomInfo.currentUserId;
+        if (actor == null) return;
+        final own = message.senderId == actor;
+        final serverNow = own ? await sourceLease.serverNow() : null;
+        if (!mounted || sourceLease.canceled || (own && serverNow == null)) return;
+        final interaction = MessageInteractionService(
+          backend: sourceLease, roomId: sourceLease.roomId, currentUserId: actor,
+          canModerate: isGroup && sourceLease.canModerateMessages,
         );
+        final event = MessageInteractionEvent(id: message.id, senderId: message.senderId,
+            originServerTs: message.timestamp);
+        if (!interaction.canRecall(event, serverNow)) return;
+        await interaction.recall(event, serverNow: serverNow);
+        if (own) recalledDrafts[message.id] = message.text;
         await controller?.refresh();
       case MessageAction.addToEmoji:
         await _addMessageToEmoji(message);
@@ -6255,7 +6366,18 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
       }
       return;
     }
-    if (towardEarlier) unawaited(_prefetchHistory());
+    if (towardEarlier &&
+        position.extentAfter <= position.viewportDimension * 2) {
+      // A bounce back from the newer edge is not an older-page gesture.
+      // A real reversal has its direction recorded by the drag notification.
+      if (_timelineScrollTowardEarlier == false && _scrollInteractionActive()) {
+        return;
+      }
+      if (_timelineScrollTowardEarlier == null) {
+        _setTimelineScrollDirection(earlier: true);
+      }
+      unawaited(_prefetchHistory());
+    }
   }
 
   void _observeMessageScrollActivityIfAttached() {
@@ -6320,7 +6442,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
 
   Future<void> _applyPendingWindowShift() async {
     if (_shiftingWindow ||
-        _userTimelineDragActive ||
+        (_userTimelineDragActive && _pendingEarlierWindow != true) ||
         !mounted ||
         !messageScrollController.hasClients ||
         ModalRoute.of(context)?.isCurrent != true) {
@@ -6466,8 +6588,6 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     if (!(controller?.hasEarlierWindow ?? false)) {
       final generation = _timelineScrollGeneration;
       final currentController = controller;
-      final oldest = widget.roomLease.oldestTimelineEventId;
-      final token = widget.roomLease.historyToken;
       try {
         await _loadEarlier();
       } catch (_) {
@@ -6476,9 +6596,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
       if (!mounted ||
           generation != _timelineScrollGeneration ||
           !identical(currentController, controller) ||
-          ModalRoute.of(context)?.isCurrent != true ||
-          (oldest == widget.roomLease.oldestTimelineEventId &&
-              token == widget.roomLease.historyToken)) {
+          ModalRoute.of(context)?.isCurrent != true) {
         return;
       }
     }
@@ -7071,7 +7189,24 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
                     TapRegion(
                       groupId: chatComposerPanelGroupId,
                       onTapOutside: (_) => _dismissComposerExtensions(),
-                      child: ChatToolsPanel(
+                      child: AccountToolsPanel(
+                        key: ValueKey((widget.api, widget.api.sessionEpoch, roomInfo.currentUserId)),
+                        load: widget.api.activatedChatTools,
+                        activate: widget.api.activateChatTool,
+                        tools: {
+                          'stats': statisticsChatTool,
+                          'betting': ChatTool(
+                            id: 'betting', name: '下注助手', icon: CupertinoIcons.square_grid_2x2,
+                            onTap: () => showCupertinoDialog<void>(
+                              context: context,
+                              builder: (dialogContext) => CupertinoAlertDialog(
+                                title: const Text('下注助手'),
+                                content: const Text('功能开发中'),
+                                actions: [CupertinoDialogAction(child: const Text('关闭'), onPressed: () => Navigator.pop(dialogContext))],
+                              ),
+                            ),
+                          ),
+                        },
                         onToolSelected: (tool) {
                           _dismissComposerExtensions();
                           tool.onTap();

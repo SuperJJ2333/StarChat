@@ -268,8 +268,7 @@ final class FlutterLocalSystemNotificationPresenter
         unreadCount: unreadCount);
     // Only Android supports the supplied byte large-icon path. Reposting a
     // normal Darwin notification would alert again without changing its icon.
-    if (defaultTargetPlatform != TargetPlatform.android ||
-        event.avatarUrl == null) {
+    if (defaultTargetPlatform != TargetPlatform.android || !event.hasAvatar) {
       return;
     }
     unawaited(avatarLoader(event).then((bytes) async {

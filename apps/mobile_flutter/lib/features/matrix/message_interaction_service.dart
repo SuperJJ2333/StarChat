@@ -31,26 +31,30 @@ final class MessageInteractionService {
     required this.backend,
     required this.roomId,
     required this.currentUserId,
+    this.canModerate = false,
   });
 
   final MessageInteractionBackend backend;
   final String roomId;
   final String currentUserId;
 
-  bool canRecall(MessageInteractionEvent event, DateTime serverNow) {
-    if (event.senderId != currentUserId) return false;
+  final bool canModerate;
+
+  bool canRecall(MessageInteractionEvent event, DateTime? serverNow) {
+    if (event.senderId != currentUserId) return canModerate;
+    if (serverNow == null) return false;
     final age = serverNow.difference(event.originServerTs);
     return !age.isNegative && age <= const Duration(minutes: 3);
   }
 
   Future<void> recall(
     MessageInteractionEvent event, {
-    required DateTime serverNow,
+    required DateTime? serverNow,
   }) {
     if (!canRecall(event, serverNow)) {
       throw StateError('消息已超过三分钟撤回期限或不属于当前账号');
     }
-    return backend.redact(roomId, event.id, '用户撤回了一条消息');
+    return backend.redact(roomId, event.id, event.senderId == currentUserId ? '用户撤回了一条消息' : '群管理员撤回了一条消息');
   }
 
   Future<void> reply(

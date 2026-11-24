@@ -1,3 +1,4 @@
+import '../contacts/member_selection_list.dart';
 import 'dart:async';
 import 'package:flutter/cupertino.dart';
 import '../../core/amount_rules.dart';
@@ -539,33 +540,18 @@ final class _State extends State<ChatTransferSheet> {
                     itemBuilder: (context, index) {
                       final contact = list[index];
                       final avatarCacheKey = _avatarCacheKey(contact.userId);
-                      return CupertinoButton(
+                      return MemberSelectionRow(
                         key: Key('chat-transfer-contact-${contact.userId}'),
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
-                        onPressed: () => Navigator.pop(sheetContext, contact),
-                        child: Row(
-                          children: [
-                            UserAvatar(
-                              avatarCacheKey: avatarCacheKey,
-                              nickname: contact.displayName,
-                              fallbackSeed: contact.userId,
-                              avatarUrl: avatarCacheKey == null
-                                  ? null
-                                  : contact.avatarUrl,
-                              size: 36,
-                            ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Text(contact.displayName,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(fontSize: 16)),
-                            ),
-                            if (recipientId == contact.userId)
-                              const Icon(CupertinoIcons.check_mark,
-                                  size: 16, color: WeChatColors.brandPrimary),
-                          ],
+                        avatar: UserAvatar(
+                          avatarCacheKey: avatarCacheKey,
+                          nickname: contact.displayName,
+                          fallbackSeed: contact.userId,
+                          avatarUrl: avatarCacheKey == null ? null : contact.avatarUrl,
+                          size: WeChatDimensions.contactAvatar,
                         ),
+                        title: contact.displayName,
+                        selected: recipientId == contact.userId,
+                        onTap: () => Navigator.pop(sheetContext, contact),
                       );
                     },
                   ),

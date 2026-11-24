@@ -32,6 +32,7 @@ final class MessageCapabilities {
     required this.sentAt,
     required this.serverNow,
     this.isSent = true,
+    this.canModerate = false,
     this.isFlashPhoto = false,
   });
 
@@ -40,12 +41,13 @@ final class MessageCapabilities {
   final DateTime sentAt;
   final DateTime serverNow;
   final bool isSent;
+  final bool canModerate;
 
   /// 闪照：阅后即焚，禁止转发（不进入转发管线）。
   final bool isFlashPhoto;
 
   bool get canRecall {
-    if (!isOwn) return false;
+    if (!isOwn) return canModerate;
     final age = serverNow.difference(sentAt);
     return !age.isNegative && age <= const Duration(minutes: 3);
   }

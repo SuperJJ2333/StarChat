@@ -102,7 +102,15 @@ final class GlobalSearchPage extends StatefulWidget {
   State<GlobalSearchPage> createState() => _GlobalSearchPageState();
 }
 
+typedef _HistoryScope = ({int query, String? account, String? matrixUser});
+
 final class _GlobalSearchPageState extends State<GlobalSearchPage> {
+  final _historyRouteChanges = StreamController<void>.broadcast();
+  _HistoryScope get _historyScope => (
+        query: _queryGeneration,
+        account: _repository?.accountKey,
+        matrixUser: widget.matrix?.userId
+      );
   late GlobalSearchController controller;
   Future<List<ContactSummary>>? contacts;
   late final PerformanceTrace _performanceTrace = widget.performanceTrace ??
@@ -206,12 +214,7 @@ final class _GlobalSearchPageState extends State<GlobalSearchPage> {
         searchTrace: () => _searchTrace,
         debounce: widget.debounce,
         sectionLimit: widget.sectionLimit,
-        primaryRoomIdOf: widget.matrix == null
-            ? null
-            : (roomId) async {
-                await widget.matrix!.prepareConversationAssociations();
-                return widget.matrix!.logicalPrimaryRoomIdSync(roomId);
-              },
+        primaryRoomIdOf: widget.matrix?.logicalPrimaryRoomIdSync,
       );
 
   @override
@@ -253,6 +256,7 @@ final class _GlobalSearchPageState extends State<GlobalSearchPage> {
   }
 
   void _changed() {
+    _historyRouteChanges.add(null);
     if (_awaitingRepositoryBinding && !_repositoryOwnerMismatch) {
       _awaitingRepositoryBinding = false;
       if (!controller.isBlank) unawaited(controller.refresh());
@@ -284,14 +288,16 @@ final class _GlobalSearchPageState extends State<GlobalSearchPage> {
     setState(() {
       contacts = Future.value(widget.identityCache!.contacts);
     });
-    unawaited(controller.refresh());
+    unawaited(controller.refreshContacts());
   }
 
   @override
   void didUpdateWidget(covariant GlobalSearchPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     final ownerChanged = oldWidget.matrix != widget.matrix ||
-        oldWidget.identityCache != widget.identityCache;
+        oldWidget.identityCache != widget.identityCache ||
+        oldWidget.repository != widget.repository ||
+        oldWidget.index != widget.index;
     if (oldWidget.identityCache != widget.identityCache) {
       oldWidget.identityCache?.removeListener(_identityChanged);
       widget.identityCache?.addListener(_identityChanged);
@@ -314,11 +320,13 @@ final class _GlobalSearchPageState extends State<GlobalSearchPage> {
       _awaitingRepositoryBinding = _repositoryOwnerMismatch;
       if (query.isNotEmpty) controller.setQuery(query);
       controller.addListener(_changed);
+      _historyRouteChanges.add(null);
     }
   }
 
   @override
   void dispose() {
+    unawaited(_historyRouteChanges.close());
     _roomGeneration++;
     _roomLoadSequence++;
     _currentRooms.clear();
@@ -387,6 +395,14 @@ final class _GlobalSearchPageState extends State<GlobalSearchPage> {
     final loader = widget.roomsLoader;
     final rooms =
         loader != null ? await loader() : await _roomsFromLocalSnapshot();
+    // The Matrix conversation snapshot has already restored the account's
+    // room associations. Custom room sources need the same preparation once.
+    if (loader != null &&
+        owner != null &&
+        generation == _roomGeneration &&
+        sequence == _roomLoadSequence) {
+      await owner.prepareConversationAssociations();
+    }
     if (generation != _roomGeneration ||
         sequence != _roomLoadSequence ||
         owner != widget.matrix) {
@@ -438,19 +454,62 @@ final class _GlobalSearchPageState extends State<GlobalSearchPage> {
     await widget.onOpenRoom(room, anchorEventId: anchorEventId);
   }
 
-  void _openConversation(GlobalSearchConversationHit conversation) {
+  List<GlobalSearchConversationHit> _visibleHistory(_HistoryScope scope) =>
+      mounted && scope == _historyScope && !_repositoryOwnerMismatch
+          ? controller.results.conversations
+          : const [];
+
+  GlobalSearchConversationHit? _currentConversation(
+          _HistoryScope scope, String roomId) =>
+      _visibleHistory(scope).where((c) => c.roomId == roomId).firstOrNull;
+
+  Future<void> _openHistoryHit(
+      _HistoryScope scope, String roomId, String eventId) async {
+    final current = _currentConversation(scope, roomId);
+    final hit =
+        current?.hits.where((hit) => hit.eventId == eventId).firstOrNull;
+    if (hit != null) await _openRoom(hit.room, anchorEventId: hit.eventId);
+  }
+
+  void _pushHistoryPage(Widget Function() contents) {
     Navigator.push<void>(
       context,
       MotionPageRoute(
-        builder: (_) => GlobalSearchConversationRecordsPage(
-          conversation: conversation,
-          room: _currentRooms[conversation.roomId] ?? conversation.latest.room,
-          identityCache: widget.identityCache,
-          avatarMedia: _avatarMedia,
-          query: controller.query,
-          onOpenHit: (hit) => _openRoom(hit.room, anchorEventId: hit.eventId),
-        ),
+        builder: (_) => StreamBuilder<void>(
+            stream: _historyRouteChanges.stream,
+            builder: (_, __) => contents()),
       ),
+    );
+  }
+
+  void _openConversation(_HistoryScope scope, String roomId) {
+    if (_currentConversation(scope, roomId) == null) return;
+    _pushHistoryPage(() {
+      final current = _currentConversation(scope, roomId);
+      if (current == null) return _morePage('聊天记录', const []);
+      return GlobalSearchConversationRecordsPage(
+        conversation: current,
+        room: _currentRooms[roomId] ?? current.latest.room,
+        identityCache: widget.identityCache,
+        avatarMedia: _avatarMedia,
+        query: controller.query,
+        onOpenHit: (hit) => _openHistoryHit(scope, roomId, hit.eventId),
+      );
+    });
+  }
+
+  Widget _historyRow(_HistoryScope scope, GlobalSearchConversationHit item) {
+    final roomId = item.roomId;
+    final singleEvent = item.isSingleHit ? item.latest.eventId : null;
+    return _ConversationRow(
+      conversation: item,
+      room: _currentRooms[roomId] ?? item.latest.room,
+      avatarMedia: _avatarMedia,
+      identityCache: widget.identityCache,
+      query: controller.query,
+      onTap: singleEvent == null
+          ? () => _openConversation(scope, roomId)
+          : () => unawaited(_openHistoryHit(scope, roomId, singleEvent)),
     );
   }
 
@@ -508,6 +567,7 @@ final class _GlobalSearchPageState extends State<GlobalSearchPage> {
     final contacts = controller.visibleContacts;
     final rooms = controller.visibleRooms;
     final conversations = controller.visibleConversations;
+    final historyScope = _historyScope;
     return ListView(children: [
       if (controller.hasNewLocalResults)
         CupertinoButton(
@@ -589,40 +649,18 @@ final class _GlobalSearchPageState extends State<GlobalSearchPage> {
       if (conversations.isNotEmpty) ...[
         const _Section('聊天记录'),
         for (final conversation in conversations)
-          _ConversationRow(
-            conversation: conversation,
-            room:
-                _currentRooms[conversation.roomId] ?? conversation.latest.room,
-            avatarMedia: _avatarMedia,
-            identityCache: widget.identityCache,
-            query: controller.query,
-            onTap: conversation.isSingleHit
-                ? () => unawaited(_openRoom(conversation.latest.room,
-                    anchorEventId: conversation.latest.eventId))
-                : () => _openConversation(conversation),
-          ),
+          _historyRow(historyScope, conversation),
         if (controller.hasMoreConversations)
           _MoreRow(
             key: const Key('global-search-more-messages'),
             label: '更多聊天记录',
-            onTap: () => _openMore(
-              title: '聊天记录',
-              children: [
-                for (final conversation in controller.results.conversations)
-                  _ConversationRow(
-                    conversation: conversation,
-                    room: _currentRooms[conversation.roomId] ??
-                        conversation.latest.room,
-                    avatarMedia: _avatarMedia,
-                    identityCache: widget.identityCache,
-                    query: controller.query,
-                    onTap: conversation.isSingleHit
-                        ? () => unawaited(_openRoom(conversation.latest.room,
-                            anchorEventId: conversation.latest.eventId))
-                        : () => _openConversation(conversation),
-                  ),
-              ],
-            ),
+            onTap: () {
+              if (_visibleHistory(historyScope).isEmpty) return;
+              _pushHistoryPage(() => _morePage('聊天记录', [
+                    for (final item in _visibleHistory(historyScope))
+                      _historyRow(historyScope, item)
+                  ]));
+            },
           ),
       ],
     ]);
@@ -641,18 +679,19 @@ final class _GlobalSearchPageState extends State<GlobalSearchPage> {
   void _openMore({required String title, required List<Widget> children}) {
     Navigator.push<void>(
       context,
-      MotionPageRoute(
-        builder: (_) => WeChatPageScaffold.navigation(
-          navigationBar: CupertinoNavigationBar(
-            automaticBackgroundVisibility: false,
-            enableBackgroundFilterBlur: false,
-            middle: Text(title),
-          ),
-          child: SafeArea(child: ListView(children: children)),
-        ),
-      ),
+      MotionPageRoute(builder: (_) => _morePage(title, children)),
     );
   }
+
+  Widget _morePage(String title, List<Widget> children) =>
+      WeChatPageScaffold.navigation(
+        navigationBar: CupertinoNavigationBar(
+          automaticBackgroundVisibility: false,
+          enableBackgroundFilterBlur: false,
+          middle: Text(title),
+        ),
+        child: SafeArea(child: ListView(children: children)),
+      );
 }
 
 /// 单条会话的命中列表（多条命中时进入；点击某条 → 打开房间并定位）。
@@ -895,10 +934,9 @@ String _searchConversationName(
       }
     }
   }
-  final fallback =
-      room.displayName == room.roomId || room.displayName == peer
-          ? (room.isDirect ? '聊天' : '群聊')
-          : room.displayName;
+  final fallback = room.displayName == room.roomId || room.displayName == peer
+      ? (room.isDirect ? '聊天' : '群聊')
+      : room.displayName;
   if (room.isDirect && peer != null) {
     return identityCache
             ?.resolveIdentity(matrixUserId: peer, displayName: fallback)

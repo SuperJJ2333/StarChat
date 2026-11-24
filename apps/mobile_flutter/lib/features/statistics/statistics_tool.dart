@@ -11,15 +11,13 @@ import '../../ui/motion/motion_page_route.dart';
 /// 来电页/统计助手共用）；旧名保留兼容引用。
 final GlobalKey<NavigatorState> statisticsNavigatorKey = callNavigatorKey;
 
-/// 幂等注册「统计助手」聊天工具（同 id 覆盖，不侵入 registry 其他逻辑）。
-void ensureStatisticsToolRegistered() => ChatToolRegistry.register(
-      const ChatTool(
-        id: 'statistics_assistant',
-        name: '统计助手',
-        icon: Icons.bar_chart,
-        onTap: _openStatisticsAssistant,
-      ),
-    );
+/// 账号激活统计助手后，工具面板使用此入口。
+const statisticsChatTool = ChatTool(
+  id: 'statistics_assistant',
+  name: '统计助手',
+  icon: Icons.bar_chart,
+  onTap: _openStatisticsAssistant,
+);
 
 /// 无上下文导航：从会话作用域栈取当前会话，打开统计助手全屏页。
 void _openStatisticsAssistant() {

@@ -1,3 +1,5 @@
+import '../../ui/components/user_avatar.dart';
+import 'member_selection_list.dart';
 import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
@@ -410,8 +412,8 @@ final class _ContactTagMembersPageState extends State<ContactTagMembersPage> {
               child: const Icon(CupertinoIcons.ellipsis))),
       child: SafeArea(
           child: Column(children: [
-        CupertinoSearchTextField(
-            key: const Key('tag-members-search'),
+        MemberSelectionSearch(
+            fieldKey: const Key('tag-members-search'),
             controller: query,
             onChanged: (_) => setState(() {})),
         Expanded(
@@ -445,13 +447,10 @@ final class _ContactTagMembersPageState extends State<ContactTagMembersPage> {
           }
           return ListView(children: [
             for (final c in items)
-              WeChatListTile(
-                  title: Text(c.displayName),
-                  trailing: removing
-                      ? Icon(selected.contains(c.userId)
-                          ? CupertinoIcons.check_mark_circled_solid
-                          : CupertinoIcons.circle)
-                      : null,
+              MemberSelectionRow(
+                  title: c.displayName,
+                  avatar: UserAvatar(nickname: c.displayName, fallbackSeed: c.userId, avatarUrl: c.avatarUrl, size: WeChatDimensions.contactAvatar),
+                  selected: removing ? selected.contains(c.userId) : null,
                   onTap: removing
                       ? () => setState(() => selected.contains(c.userId)
                           ? selected.remove(c.userId)
@@ -556,7 +555,7 @@ final class _PickerState extends State<ContactTagFriendPickerPage> {
               child: const Text('完成'))),
       child: SafeArea(
           child: Column(children: [
-        CupertinoSearchTextField(
+        MemberSelectionSearch(
             controller: query, onChanged: (_) => setState(() {})),
         WeChatListTile(title: const Text('导入群聊中的朋友'), onTap: () {}),
         WeChatListTile(title: const Text('导入标签中的朋友'), onTap: () {}),
@@ -594,11 +593,10 @@ final class _PickerState extends State<ContactTagFriendPickerPage> {
           }
           return ListView(children: [
             for (final c in items)
-              WeChatListTile(
-                  title: Text(c.displayName),
-                  trailing: Icon(selected.contains(c.userId)
-                      ? CupertinoIcons.check_mark_circled_solid
-                      : CupertinoIcons.circle),
+              MemberSelectionRow(
+                  title: c.displayName,
+                  avatar: UserAvatar(nickname: c.displayName, fallbackSeed: c.userId, avatarUrl: c.avatarUrl, size: WeChatDimensions.contactAvatar),
+                  selected: selected.contains(c.userId),
                   onTap: () => setState(() => selected.contains(c.userId)
                       ? selected.remove(c.userId)
                       : selected.add(c.userId)))

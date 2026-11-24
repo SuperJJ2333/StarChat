@@ -7,6 +7,21 @@ const groupAnnouncementStateType = 'com.changliao.group.announcement';
 final class GroupRoomAuthority {
   GroupRoomAuthority(this.room);
   final Room room;
+  Stream<void> detailsChanges(Stream<void> sync) =>
+      Stream<void>.multi((controller) {
+        final updates =
+            sync.listen(controller.add, onError: controller.addError);
+        final powers = room.client.onRoomState.stream
+            .where((update) =>
+                update.roomId == room.id &&
+                update.state.type == EventTypes.RoomPowerLevels &&
+                update.state.stateKey == '')
+            .listen((_) => controller.add(null), onError: controller.addError);
+        controller.onCancel = () async {
+          await Future.wait([updates.cancel(), powers.cancel()]);
+        };
+      });
+
   String get ownerId {
     final users = room.getState(EventTypes.RoomPowerLevels)?.content['users'];
     if (users is Map) {

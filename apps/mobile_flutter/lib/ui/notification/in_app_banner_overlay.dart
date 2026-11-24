@@ -5,6 +5,7 @@ import 'package:flutter/cupertino.dart';
 import '../../core/notification/in_app_banner_controller.dart';
 import '../foundation/wechat_tokens.dart';
 import '../components/user_avatar.dart';
+import '../chat/group_avatar_mosaic.dart';
 
 /// 应用内顶部通知横幅（PRD §7）。
 ///
@@ -113,12 +114,23 @@ final class _InAppBannerOverlayState extends State<InAppBannerOverlay> {
         ),
         child: Row(
           children: [
-            UserAvatar(
-                nickname: item.title,
-                fallbackSeed: item.avatarSeed ?? item.conversationId,
-                avatarUrl: item.avatarUrl,
-                avatarHeaders: item.avatarHeaders,
-                size: 38),
+            if (item.groupAvatarMembers.isNotEmpty)
+              GroupAvatarMosaic(size: 38, avatars: [
+                for (final member in item.groupAvatarMembers)
+                  UserAvatar(
+                      nickname: member.name,
+                      fallbackSeed: member.seed,
+                      avatarUrl: member.url,
+                      avatarHeaders: member.headers,
+                      size: 38),
+              ])
+            else
+              UserAvatar(
+                  nickname: item.title,
+                  fallbackSeed: item.avatarSeed ?? item.conversationId,
+                  avatarUrl: item.avatarUrl,
+                  avatarHeaders: item.avatarHeaders,
+                  size: 38),
             const SizedBox(width: 10),
             Expanded(
               child: Column(

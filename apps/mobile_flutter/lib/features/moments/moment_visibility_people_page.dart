@@ -1,3 +1,4 @@
+import '../contacts/member_selection_list.dart';
 import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
@@ -146,12 +147,8 @@ final class _MomentVisibilityPeoplePageState
             }
             return Column(
               children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
-                  child: CupertinoSearchTextField(
-                    placeholder: '搜索',
-                    onChanged: (value) => setState(() => _query = value),
-                  ),
+                MemberSelectionSearch(
+                  onChanged: (value) => setState(() => _query = value),
                 ),
                 Container(
                   color: WeChatColors.elevatedSurface(context),
@@ -227,21 +224,21 @@ final class _MomentVisibilityPeoplePageState
         if (query.isEmpty ||
             contact.displayName.toLowerCase().contains(query) ||
             contact.nickname?.toLowerCase().contains(query) == true)
-          WeChatListTile(
+          MemberSelectionRow(
             key: Key('visibility-friend-${contact.userId}'),
             // 自定义头像：与全 App 一致的 UserAvatar 渲染与缓存机制。
-            leading: UserAvatar(
+            avatar: UserAvatar(
               nickname: contact.displayName,
               fallbackSeed: contact.userId,
               avatarUrl: contact.avatarUrl,
-              size: 36,
+              size: WeChatDimensions.contactAvatar,
             ),
-            title: Text(contact.displayName),
+            title: contact.displayName,
             subtitle: contact.remark?.trim().isNotEmpty == true &&
                     contact.nickname?.trim().isNotEmpty == true
                 ? Text(contact.nickname!.trim())
                 : null,
-            trailing: _check(users.contains(contact.userId)),
+            selected: users.contains(contact.userId),
             onTap: () => setState(() {
               users.contains(contact.userId)
                   ? users.remove(contact.userId)

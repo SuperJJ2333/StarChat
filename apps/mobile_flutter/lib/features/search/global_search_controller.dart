@@ -40,7 +40,7 @@ final class GlobalSearchController extends ChangeNotifier {
 
   /// 逻辑会话归并（缺陷 0919 项 3）：roomId 是登记在案的重复房间时返回
   /// 其 primary 房间号，命中按逻辑会话归组；命中条目自身仍保留来源房间。
-  final Future<String?> Function(String roomId)? primaryRoomIdOf;
+  final FutureOr<String?> Function(String roomId)? primaryRoomIdOf;
   final Duration debounce;
   final int sectionLimit;
   final int hitLimit;
@@ -53,6 +53,7 @@ final class GlobalSearchController extends ChangeNotifier {
   Object? error;
   GlobalSearchResults results = GlobalSearchResults.empty;
   int _epoch = 0;
+  int _contactRequest = 0;
   Timer? _timer;
   bool _disposed = false;
 
@@ -79,6 +80,7 @@ final class GlobalSearchController extends ChangeNotifier {
     error = null;
     hasNewLocalResults = false;
     if (change.kind == LocalSearchChangeKind.reset) {
+      _contactRequest++;
       results = GlobalSearchResults.empty;
     } else {
       final removed = change.eventIds;
@@ -125,16 +127,16 @@ final class GlobalSearchController extends ChangeNotifier {
 
   /// 解析本轮命中的 roomId→primary 映射后按逻辑会话聚合。
   Future<List<GlobalSearchConversationHit>> _aggregateConversations(
-      List<GlobalSearchMessageHit> hits) async {
+      List<GlobalSearchMessageHit> hits, int epoch) async {
     final lookup = primaryRoomIdOf;
     if (lookup == null) return aggregateConversationHits(hits);
-    final primaryByRoom = <String, String>{};
+    final primaryByRoom = <String, String?>{};
     for (final hit in hits) {
+      if (_disposed || epoch != _epoch) return const [];
       if (primaryByRoom.containsKey(hit.roomId)) continue;
-      final primary = await lookup(hit.roomId);
-      if (primary != null && primary.isNotEmpty) {
-        primaryByRoom[hit.roomId] = primary;
-      }
+      final primary = lookup(hit.roomId);
+      primaryByRoom[hit.roomId] =
+          primary is Future<String?> ? await primary : primary;
     }
     return aggregateConversationHits(hits,
         primaryRoomIdOf: (roomId) => primaryByRoom[roomId]);
@@ -145,6 +147,7 @@ final class GlobalSearchController extends ChangeNotifier {
     if (_query == value) return;
     _query = value;
     _epoch++;
+    _contactRequest++;
     hasNewLocalResults = false;
     _timer?.cancel();
     _timer = null;
@@ -185,53 +188,59 @@ final class GlobalSearchController extends ChangeNotifier {
       // 结果卡在它后面（微信级加载模型 L2）。
       final rooms = await loadRooms();
       if (epoch != _epoch || _disposed) return; // stale：旧查询不得覆盖新结果
-      var contacts = results.contacts;
-      Future<GlobalSearchResults> calculate() async {
-        final activeRepository = repository;
-        final trace = searchTrace?.call();
-        final List<GlobalSearchMessageHit> hits;
-        if (activeRepository == null) {
-          trace?.mark(PerformanceStage.localSearchStarted);
-          hits = index.search(needle, limit: hitLimit);
-          trace?.mark(PerformanceStage.localSearchDone);
-          trace?.setSearchResultCount(hits.length);
-        } else {
-          hits = activeRepository.search(needle, limit: hitLimit, trace: trace);
-        }
-        return GlobalSearchResults(
-          contacts: [
-            for (final contact in contacts)
-              if (_matchesContact(contact, needle)) contact,
-          ],
-          rooms: [
-            for (final room in rooms)
-              if (!room.isDirect && _matchesRoom(room, needle)) room,
-          ],
-          conversations: await _aggregateConversations(hits),
-        );
+      final activeRepository = repository;
+      final trace = searchTrace?.call();
+      final List<GlobalSearchMessageHit> hits;
+      if (activeRepository == null) {
+        trace?.mark(PerformanceStage.localSearchStarted);
+        hits = index.search(needle, limit: hitLimit);
+        trace?.mark(PerformanceStage.localSearchDone);
+        trace?.setSearchResultCount(hits.length);
+      } else {
+        hits = activeRepository.search(needle, limit: hitLimit, trace: trace);
       }
-
-      // 先发布：本地房间/聊天记录立刻可见。
-      final localResults = await calculate();
+      final groups = await _aggregateConversations(hits, epoch);
       if (epoch != _epoch || _disposed) return;
-      results = localResults;
+      results = GlobalSearchResults(
+        contacts:
+            results.contacts.where((c) => _matchesContact(c, needle)).toList(),
+        rooms: [
+          for (final room in rooms)
+            if (!room.isDirect && _matchesRoom(room, needle)) room,
+        ],
+        conversations: groups,
+      );
       loading = false;
       notifyListeners();
 
-      // 联系人到位后再补一次（此时才可能出现网络等待）。
-      final fresh = await loadContacts();
-      if (epoch != _epoch || _disposed) return;
-      contacts = fresh;
-      final contactResults = await calculate();
-      if (epoch != _epoch || _disposed) return;
-      results = contactResults;
-      notifyListeners();
+      if (epoch == _epoch && !_disposed) await refreshContacts();
     } catch (error) {
       if (epoch != _epoch || _disposed) return;
       this.error = error;
       loading = false;
       notifyListeners();
     }
+  }
+
+  /// A contact refresh may finish after a withdrawal. It updates only the
+  /// current contacts section, leaving current chat visibility authoritative.
+  Future<void> refreshContacts() async {
+    if (_disposed || isBlank) return;
+    final request = ++_contactRequest;
+    final needle = _query.trim().toLowerCase();
+    try {
+      final fresh = await loadContacts();
+      if (request != _contactRequest || _disposed) return;
+      results = GlobalSearchResults(
+        contacts: fresh.where((c) => _matchesContact(c, needle)).toList(),
+        rooms: results.rooms,
+        conversations: results.conversations,
+      );
+    } catch (error) {
+      if (request != _contactRequest || _disposed) return;
+      this.error = error;
+    }
+    notifyListeners();
   }
 
   static bool _matchesContact(

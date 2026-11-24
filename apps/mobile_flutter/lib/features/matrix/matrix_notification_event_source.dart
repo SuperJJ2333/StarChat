@@ -236,12 +236,52 @@ final class MatrixNotificationEventSource implements NotificationEventSource {
         avatarUrl: avatar?.url,
         avatarHeaders: avatar?.headers ?? const {},
         avatarSeed: avatarSeed,
+        groupAvatarMembers: !room.isDirectChat && avatar == null
+            ? _groupAvatarMembers(room, preference, currentUserId)
+            : const [],
         timestamp: raw.originServerTs,
       ),
       isOwnMessage: false,
       isCurrentConversation: readState.isRoomOpen(roomId),
       muteDecision: muteDecision,
       isAttention: preference.attention && !preference.muted,
+    );
+  }
+
+  List<NotificationAvatarMember> _groupAvatarMembers(
+      Room room, ConversationPreference preference, String account) {
+    final members = {
+      for (final member in room.getParticipants([Membership.join]))
+        member.id: member
+    };
+    return [
+      for (final id
+          in reconcileMemberOrder(preference.memberOrderIds, members.keys)
+              .take(9))
+        _avatarMember(members[id]!, account),
+    ];
+  }
+
+  NotificationAvatarMember _avatarMember(User member, String account) {
+    final name = member.calcDisplayname();
+    final identity = displayNameResolver.identityForMember(member.id, name);
+    final profileUrl = identity == null
+        ? displayNameResolver.avatarUrlFor(member.id)
+        : identity.avatarUrl;
+    final avatar = MatrixAvatarUrlResolver.resolveImmediately(
+      avatarUri: (profileUrl == null ? null : Uri.tryParse(profileUrl)) ??
+          (identity?.avatarIsKnown == true ? null : member.avatarUrl),
+      homeserver: client.homeserver,
+      accessToken: client.accessToken,
+      size: 96,
+    );
+    return (
+      name: identity?.displayName ??
+          displayNameResolver.resolveSync(member.id, matrixDisplayName: name),
+      seed: identity?.cacheKey ??
+          'identity:${Uri.encodeComponent('matrix:$account')}:${Uri.encodeComponent(member.id)}',
+      url: avatar?.url,
+      headers: avatar?.headers ?? const {}
     );
   }
 

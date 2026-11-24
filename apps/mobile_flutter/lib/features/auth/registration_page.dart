@@ -3,6 +3,7 @@ import '../../core/business_phone_contracts.dart';
 import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart' show SynchronousFuture;
 
 import '../../ui/components/auth_surface_card.dart';
 import '../../ui/components/immersive_auth_scaffold.dart';
@@ -22,10 +23,12 @@ final class RegistrationPage extends StatefulWidget {
     required this.controller,
     required this.onVerification,
     required this.onBack,
+    this.initialPhone,
   });
   final RegistrationController controller;
   final ValueChanged<String> onVerification;
   final VoidCallback onBack;
+  final String? initialPhone;
   @override
   State<RegistrationPage> createState() => _RegistrationPageState();
 }
@@ -56,14 +59,17 @@ final class _RegistrationPageState extends State<RegistrationPage>
   InvitationValidationState _inviteState = InvitationValidationState.initial;
   String _inviteMessage = '';
   Timer? _inviteDebounce;
+  int _inviteRevision = 0;
+  late Future<bool?> _invitationRequired;
 
   @override
   void initState() {
     super.initState();
+    _invitationRequired = widget.controller.gateway.fetchRegistrationInvitationRequired();
     WidgetsBinding.instance.addObserver(this);
     widget.controller.tickSecond();
-    _phoneMode = widget.controller.isPhoneRegistration;
-    phone.text = widget.controller.registrationPhone ?? '';
+    _phoneMode = widget.initialPhone != null || widget.controller.isPhoneRegistration;
+    phone.text = widget.initialPhone ?? widget.controller.registrationPhone ?? '';
     nickname.text = widget.controller.draft.nickname;
     username.text = widget.controller.draft.username;
     password.text = widget.controller.draft.password;
@@ -76,7 +82,10 @@ final class _RegistrationPageState extends State<RegistrationPage>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) widget.controller.tickSecond();
+    if (state == AppLifecycleState.resumed) {
+      _invitationRequired = widget.controller.gateway.fetchRegistrationInvitationRequired();
+      widget.controller.tickSecond();
+    }
   }
 
   @override
@@ -104,14 +113,12 @@ final class _RegistrationPageState extends State<RegistrationPage>
     // BUG-01：用户重新编辑邀请码后，旧的提交期字段错误立即失效，
     // 否则内联状态行被压制、字段错误行显示的是上一轮的结论。
     widget.controller.clearInvitationCodeError();
-    final code = invitation.text.trim();
-    if (code.isEmpty) {
-      setState(() {
-        _inviteState = InvitationValidationState.initial;
-        _inviteMessage = '';
-      });
-      return;
-    }
+    _inviteRevision++;
+    setState(() {
+      _inviteState = InvitationValidationState.initial;
+      _inviteMessage = '';
+    });
+    if (invitation.text.trim().isEmpty) return;
     _inviteDebounce = Timer(const Duration(milliseconds: 600), () {
       _runInvitationCheck();
     });
@@ -119,6 +126,7 @@ final class _RegistrationPageState extends State<RegistrationPage>
 
   /// 校验一次邀请码：LOADING → 终态；网络/服务端故障提供「重新加载」。
   Future<void> _runInvitationCheck() async {
+    final revision = _inviteRevision;
     final code = invitation.text.trim();
     if (code.isEmpty || _inviteState == InvitationValidationState.loading) {
       return;
@@ -131,13 +139,13 @@ final class _RegistrationPageState extends State<RegistrationPage>
       final result = await widget.controller.gateway
           .validateInvitation(code)
           .timeout(const Duration(seconds: 8));
-      if (!mounted) return;
+      if (!mounted || revision != _inviteRevision) return;
       setState(() {
         _inviteState = result.state;
         _inviteMessage = result.message;
       });
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || revision != _inviteRevision) return;
       final mapped = mapInvitationFailure(error);
       setState(() {
         _inviteState = mapped.state;
@@ -225,7 +233,6 @@ final class _RegistrationPageState extends State<RegistrationPage>
       email: email.text,
       password: password.text,
       passwordConfirmation: passwordConfirmation.text,
-      invitationCode: invitation.text,
     );
     if (_phoneMode) {
       errors.remove('email');
@@ -292,7 +299,15 @@ final class _RegistrationPageState extends State<RegistrationPage>
       passwordConfirmation: passwordConfirmation.text,
       invitationCode: invitation.text.trim(),
     );
-    if (ok && mounted) setState(() {});
+    if (!mounted) return;
+    if (!ok && invitation.text.trim().isEmpty &&
+        widget.controller.state.fieldErrors.containsKey('invitation_code')) {
+      setState(() {
+        _invitationRequired = SynchronousFuture(true);
+      });
+    } else if (ok) {
+      setState(() {});
+    }
   }
 
   @override
@@ -325,13 +340,6 @@ final class _RegistrationPageState extends State<RegistrationPage>
                         style: TextStyle(
                           fontSize: WeChatTypography.display,
                           fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      const Text(
-                        '使用邀请码注册安全账号',
-                        style: TextStyle(
-                          color: WeChatColors.textSecondary,
-                          fontSize: WeChatTypography.subhead,
                         ),
                       ),
                       const SizedBox(height: 20),
@@ -443,17 +451,24 @@ final class _RegistrationPageState extends State<RegistrationPage>
                       ),
                       _fieldError('password_confirmation'),
                       const SizedBox(height: WeChatSpacing.md),
-                      AuthTextField(
-                        key: const Key('auth-registration-invitation'),
-                        label: '邀请码',
-                        placeholder: '邀请码（必填）',
-                        controller: invitation,
-                        enabled: !loading,
-                        textInputAction: TextInputAction.next,
-                        onChanged: (_) {
-                          setState(() {});
-                          _scheduleInvitationCheck();
-                        },
+                      FutureBuilder<bool?>(
+                        future: _invitationRequired,
+                        builder: (context, policy) => AuthTextField(
+                          key: const Key('auth-registration-invitation'),
+                          label: '邀请码',
+                          placeholder: switch (policy.data) {
+                            true => '邀请码（必填）',
+                            false => '邀请码（新用户选填）',
+                            null => '如有邀请码，请填写',
+                          },
+                          controller: invitation,
+                          enabled: !loading,
+                          textInputAction: TextInputAction.next,
+                          onChanged: (_) {
+                            setState(() {});
+                            _scheduleInvitationCheck();
+                          },
+                        ),
                       ),
                       _inviteStatusRow(),
                       _fieldError('invitation_code'),

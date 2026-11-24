@@ -1,5 +1,7 @@
 import 'package:flutter/foundation.dart';
 
+import 'notification_event.dart';
+
 /// 应用内顶部横幅条目（PRD §7）。
 final class InAppBannerItem {
   const InAppBannerItem({
@@ -11,6 +13,7 @@ final class InAppBannerItem {
     this.avatarUrl,
     this.avatarHeaders = const {},
     this.avatarSeed,
+    this.groupAvatarMembers = const [],
   });
 
   final String id;
@@ -22,6 +25,7 @@ final class InAppBannerItem {
   final String? avatarUrl;
   final Map<String, String> avatarHeaders;
   final String? avatarSeed;
+  final List<NotificationAvatarMember> groupAvatarMembers;
   final DateTime timestamp;
 }
 

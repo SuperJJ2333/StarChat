@@ -134,6 +134,7 @@ final class RoomMessageViewModel {
     this.redPacketRecipientMatrixId,
     this.voiceDuration = const Duration(seconds: 1),
     this.isRecalled = false,
+    this.redactedByOther = false,
     this.replyToEventId,
     this.replyExcerpt,
     this.nudge,
@@ -174,6 +175,7 @@ final class RoomMessageViewModel {
   final String? redPacketRecipientMatrixId;
   final Duration voiceDuration;
   final bool isRecalled;
+  final bool redactedByOther;
   final String? replyToEventId;
   final String? replyExcerpt;
   final NudgeInfo? nudge;
@@ -224,6 +226,7 @@ final class RoomMessageViewModel {
           redPacketRecipientMatrixId == other.redPacketRecipientMatrixId &&
           voiceDuration == other.voiceDuration &&
           isRecalled == other.isRecalled &&
+          redactedByOther == other.redactedByOther &&
           replyToEventId == other.replyToEventId &&
           replyExcerpt == other.replyExcerpt &&
           callVideo == other.callVideo &&
@@ -271,6 +274,7 @@ final class RoomMessageViewModel {
         redPacketRecipientMatrixId: redPacketRecipientMatrixId,
         voiceDuration: voiceDuration,
         isRecalled: isRecalled,
+        redactedByOther: redactedByOther,
         replyToEventId: replyToEventId,
         replyExcerpt: replyExcerpt ?? this.replyExcerpt,
         nudge: nudge ?? this.nudge,

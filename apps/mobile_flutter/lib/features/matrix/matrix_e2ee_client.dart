@@ -32,6 +32,7 @@ import 'emoji_preview_cache.dart';
 import 'group_room_authority.dart';
 import 'group_announcement_service.dart';
 import 'group_join_notices.dart';
+import 'group_moderation_notice.dart';
 import 'dart:async';
 import 'media_cache.dart';
 import 'media_index.dart' show MediaVariantKind;
@@ -1649,9 +1650,12 @@ final class MatrixRoomLease
         CachedAvatarMediaCapability,
         NudgeBackend,
         MessageInteractionBackend {
-  MatrixRoomLease._(this.owner, this.roomId);
+  MatrixRoomLease._(this.owner, this.roomId)
+      : _searchIdentity = (owner.userId, owner.deviceId, owner.homeserver);
   final MatrixSdkE2eeClient owner;
   final String roomId;
+  final (String?, String?, Uri) _searchIdentity;
+  MatrixRoomLease? _searchConversation;
   Room? _room;
   Future<void>? _detaching;
   Future<void>? _canceling;
@@ -1675,17 +1679,26 @@ final class MatrixRoomLease
   bool _appendChangeQueued = false, _calendarChangeQueued = false;
   final _localSearchEventIds = <String, MatrixSearchEventIds>{};
   final _localSearchCutoffs = <String, DateTime?>{};
+  Set<String>? _admittedSearchRooms;
   int _localSearchIdsRevision = -1;
   LocalRoomHistorySnapshot? _localHistorySnapshot;
   int get localHistorySearchRevision {
-    var changed = false;
-    for (final id in localHistorySearchRoomIds) {
+    _refreshLocalSearchRevision();
+    return _localHistorySearchRevision;
+  }
+
+  void _refreshLocalSearchRevision() {
+    final ids = localHistorySearchRoomIds.toSet();
+    final previous = _admittedSearchRooms;
+    var changed = previous != null && !setEquals(previous, ids);
+    _admittedSearchRooms = ids;
+    _localSearchCutoffs.removeWhere((key, _) => !ids.contains(key));
+    for (final id in ids) {
       final cutoff = owner._localHistoryStore?.lastHistoryCutoff(id);
       if (_localSearchCutoffs[id] != cutoff) changed = true;
       _localSearchCutoffs[id] = cutoff;
     }
     if (changed) invalidateLocalHistorySearch();
-    return _localHistorySearchRevision;
   }
 
   void invalidateLocalHistorySearch() {
@@ -1752,12 +1765,11 @@ final class MatrixRoomLease
     final snapshot = localHistorySnapshot;
     final anchor = snapshot.anchorForDay(day);
     final source = snapshot.anchorSourceForDay(day);
-    if (anchor != null &&
-        source != null &&
-        (source == roomId || _historyLeases.containsKey(source))) {
+    if (anchor != null && source != null && canSearchHistorySource(source)) {
       _logicalTimeline?.hintSource(anchor, source);
+      return anchor;
     }
-    return anchor;
+    return null;
   }
 
   String? localAnchorSourceForDay(DateTime day) =>
@@ -1766,16 +1778,102 @@ final class MatrixRoomLease
   ({List<String> ids, bool rescan}) takeSearchEventDelta() =>
       _searchEventDelta.drain();
 
-  List<String> get localHistorySearchRoomIds =>
-      [roomId, ..._historyLeases.keys];
+  bool get _joinedSearchOwner =>
+      isCurrentLocalOwner &&
+      _room!.membership == Membership.join &&
+      _searchIdentity == (owner.userId, owner.deviceId, owner.homeserver);
+
+  bool canSearchHistorySource(String sourceRoomId) {
+    if (!_joinedSearchOwner ||
+        _searchConversation?.canSearchHistorySource(roomId) == false) {
+      return false;
+    }
+    if (sourceRoomId == roomId) return true;
+    return _historyLeases[sourceRoomId]?._joinedSearchOwner == true &&
+        owner.logicalRoomSourcesSync(roomId).contains(sourceRoomId);
+  }
+
+  List<String> get localHistorySearchRoomIds {
+    if (!canSearchHistorySource(roomId)) return const [];
+    if (_historyLeases.isEmpty) return [roomId];
+    final associated = owner.logicalRoomSourcesSync(roomId);
+    return [
+      roomId,
+      for (final source in _historyLeases.entries)
+        if (source.value._joinedSearchOwner && associated.contains(source.key))
+          source.key
+    ];
+  }
+
   List<String> get notificationRoomIds => List<String>.unmodifiable(
       {roomId, ...owner.logicalRoomSourcesSync(roomId)});
+
+  /// Only the joined source's current continuous fragment is eligible for
+  /// provisional search. Other retained fragments remain in the full index.
+  Stream<LocalHistoryPage<ChatSearchMessage>> recentLocalSearchRows(
+      String sourceRoomId, int limit, bool Function() active) async* {
+    if (limit <= 0 || !active() || !canSearchHistorySource(sourceRoomId)) {
+      return;
+    }
+    final source = sourceRoomId == roomId
+        ? _activeRoom
+        : _historyLeases[sourceRoomId]!._activeRoom;
+    final database = source.client.database;
+    if (database is! MatrixSdkDatabase) return;
+    final generation = source.historyGeneration;
+    final revision = localHistorySearchRevision;
+    bool current() =>
+        active() &&
+        canSearchHistorySource(sourceRoomId) &&
+        source.historyGeneration == generation &&
+        localHistorySearchRevision == revision;
+    if (!await _withLeaseOperation(
+            (_) => database.needsRecentSearchFragment(source)) ||
+        !current()) {
+      return;
+    }
+    final handle = await _withLeaseOperation(
+        (_) => database.openTimelineIdSnapshot(source));
+    try {
+      var remaining = limit;
+      while (remaining > 0 && current()) {
+        // A legacy ID page opens its own encrypted reader. Reuse that bounded
+        // page while loading plaintext in small, cancelable batches.
+        final page = await _withLeaseOperation(
+            (_) => handle.next(limit: remaining.clamp(1, 256)));
+        if (current()) handle.accept(page);
+        var unreported = page.rawCount;
+        for (var start = 0;; start += 64) {
+          final end = (start + 64).clamp(0, page.ids.length);
+          final rows = current() && start < end
+              ? await readLocalSearchByIds(
+                  sourceRoomId, page.ids.sublist(start, end))
+              : const <ChatSearchMessage>[];
+          final valid = current();
+          final last = end == page.ids.length || !valid;
+          // Charge every raw slot, including tombstones, before the next
+          // source can spend any remaining budget.
+          final consumed = last ? unreported : end - start;
+          unreported -= consumed;
+          remaining -= consumed;
+          yield LocalHistoryPage(valid ? rows : const <ChatSearchMessage>[],
+              rawCount: consumed,
+              nextOffset: limit - remaining,
+              hasMore: valid && (!last || page.hasMore));
+          if (!valid) return;
+          if (last) break;
+        }
+        if (!page.hasMore || page.rawCount == 0) return;
+      }
+    } finally {
+      handle.dispose();
+    }
+  }
 
   Future<LocalSearchIdSnapshot> openLocalSearchIds(String sourceRoomId,
           {MatrixSearchSnapshotBudget? budget}) =>
       _withLeaseOperation((room) async {
-        if (sourceRoomId != roomId &&
-            !_historyLeases.containsKey(sourceRoomId)) {
+        if (!canSearchHistorySource(sourceRoomId)) {
           throw StateError('Unknown conversation history source');
         }
         final source = sourceRoomId == roomId
@@ -1787,9 +1885,7 @@ final class MatrixRoomLease
         }
         final revision = localHistorySearchRevision;
         final ids = await database.openSearchEventIds(source, budget: budget);
-        if (canceled ||
-            owner._accessRevoked ||
-            !identical(owner._client, source.client) ||
+        if (!canSearchHistorySource(sourceRoomId) ||
             revision != localHistorySearchRevision) {
           ids.dispose();
           throw const HistorySearchCancelled();
@@ -1800,8 +1896,7 @@ final class MatrixRoomLease
   Future<List<ChatSearchMessage>> readLocalSearchByIds(
           String sourceRoomId, List<String> eventIds) =>
       _withLeaseOperation((room) async {
-        if (sourceRoomId != roomId &&
-            !_historyLeases.containsKey(sourceRoomId)) {
+        if (!canSearchHistorySource(sourceRoomId)) {
           throw StateError('Unknown conversation history source');
         }
         final source = sourceRoomId == roomId
@@ -1828,9 +1923,7 @@ final class MatrixRoomLease
           trace.finish(result: PerformanceResult.failed);
           rethrow;
         }
-        if (canceled ||
-            owner._accessRevoked ||
-            !identical(owner._client, source.client) ||
+        if (!canSearchHistorySource(sourceRoomId) ||
             revision != localHistorySearchRevision) {
           throw const HistorySearchCancelled();
         }
@@ -1842,9 +1935,7 @@ final class MatrixRoomLease
           }
           if ((i + 1) % 64 == 0) {
             await Future<void>.delayed(Duration.zero);
-            if (canceled ||
-                owner._accessRevoked ||
-                !identical(owner._client, source.client) ||
+            if (!canSearchHistorySource(sourceRoomId) ||
                 revision != localHistorySearchRevision) {
               throw const HistorySearchCancelled();
             }
@@ -1857,8 +1948,7 @@ final class MatrixRoomLease
   Future<List<ChatSearchMessage>> readLocalSearchPage(
           String sourceRoomId, int offset, int limit) =>
       _withLeaseOperation((room) async {
-        if (sourceRoomId != roomId &&
-            !_historyLeases.containsKey(sourceRoomId)) {
+        if (!canSearchHistorySource(sourceRoomId)) {
           throw StateError('Unknown conversation history source');
         }
         final source = sourceRoomId == roomId
@@ -1874,8 +1964,8 @@ final class MatrixRoomLease
         trace.mark(PerformanceStage.databaseSearchStarted);
         late final List<Event?> events;
         late final List<String> pageIds;
+        final revision = localHistorySearchRevision;
         try {
-          final revision = localHistorySearchRevision;
           if (_localSearchIdsRevision != revision) {
             for (final ids in _localSearchEventIds.values) {
               ids.dispose();
@@ -1885,9 +1975,7 @@ final class MatrixRoomLease
           }
           final cachedIds = _localSearchEventIds[sourceRoomId];
           final ids = cachedIds ?? await database.openSearchEventIds(source);
-          if (canceled ||
-              owner._accessRevoked ||
-              !identical(owner._client, source.client) ||
+          if (!canSearchHistorySource(sourceRoomId) ||
               revision != localHistorySearchRevision) {
             if (cachedIds == null) ids.dispose();
             throw const HistorySearchCancelled();
@@ -1911,10 +1999,9 @@ final class MatrixRoomLease
           rethrow;
         }
         void checkActiveSearch() {
-          if (canceled ||
-              owner._accessRevoked ||
-              !identical(owner._client, source.client)) {
-            throw StateError('Local history search lease no longer active');
+          if (!canSearchHistorySource(sourceRoomId) ||
+              revision != localHistorySearchRevision) {
+            throw const HistorySearchCancelled();
           }
         }
 
@@ -1983,6 +2070,12 @@ final class MatrixRoomLease
 
   Future<void> runLocalHistoryMutation(Future<void> Function() apply) =>
       owner.runLocalHistoryMutation(apply);
+
+  bool get canModerateMessages {
+    final room = _room;
+    return !canceled && room != null && room.membership == Membership.join &&
+        !room.isDirectChat && room.ownPowerLevel >= 50 && room.canRedact;
+  }
 
   Room get _activeRoom =>
       _room ?? (throw StateError('Matrix room lease is not active'));
@@ -2435,6 +2528,7 @@ final class MatrixRoomLease
 
   final Map<String, MatrixRoomLease> _historyLeases = {};
   StreamSubscription<void>? _logicalSync;
+  StreamSubscription<SyncUpdate>? _searchAccessSync;
   StreamSubscription<EventUpdate>? _logicalEvents;
   StreamSubscription<({String roomId, StrippedStateEvent state})>?
       _logicalRoomState;
@@ -2457,12 +2551,15 @@ final class MatrixRoomLease
 
   Future<void> hintLogicalEventSource(
       String eventId, String sourceRoomId) async {
-    await _refreshLogicalSources?.call();
     final timeline = _logicalTimeline;
     if (canceled || timeline == null) {
       throw StateError('Logical timeline unavailable');
     }
     if (sourceRoomId != roomId && !_historyLeases.containsKey(sourceRoomId)) {
+      await _refreshLogicalSources?.call();
+    }
+    if (!identical(timeline, _logicalTimeline) ||
+        !canSearchHistorySource(sourceRoomId)) {
       throw StateError('Event source is not associated with this conversation');
     }
     timeline.hintSource(eventId, sourceRoomId);
@@ -2492,6 +2589,8 @@ final class MatrixRoomLease
         _logicalRoomState = null;
         unawaited(_logicalSync?.cancel());
         _logicalSync = null;
+        unawaited(_searchAccessSync?.cancel());
+        _searchAccessSync = null;
         for (final lease in _historyLeases.values.toList()) {
           unawaited(lease.cancel());
         }
@@ -2509,6 +2608,7 @@ final class MatrixRoomLease
         attachAgain = false;
         if (canceled || !identical(_logicalTimeline, merged)) return;
         await owner.prepareConversationAssociations();
+        if (_admittedSearchRooms != null) _refreshLocalSearchRevision();
         for (final sourceId in owner.logicalRoomSourcesSync(roomId)) {
           if (canceled || !identical(_logicalTimeline, merged)) return;
           if (sourceId == roomId || _historyLeases.containsKey(sourceId)) {
@@ -2522,6 +2622,13 @@ final class MatrixRoomLease
               await source.cancel();
               return;
             }
+            if (!source._joinedSearchOwner ||
+                !owner.logicalRoomSourcesSync(roomId).contains(sourceId)) {
+              timeline.dispose();
+              await source.cancel();
+              continue;
+            }
+            source._searchConversation = this;
             merged.addSource(sourceId, timeline);
             sourcesChanged = true;
             _historyLeases[sourceId] = source;
@@ -2533,8 +2640,7 @@ final class MatrixRoomLease
         }
         if (anchorEventId != null &&
             anchorRoomId != null &&
-            (anchorRoomId == roomId ||
-                _historyLeases.containsKey(anchorRoomId))) {
+            canSearchHistorySource(anchorRoomId)) {
           merged.hintSource(anchorEventId, anchorRoomId);
         }
         if (sourcesChanged) onUpdate();
@@ -2563,6 +2669,21 @@ final class MatrixRoomLease
         throw StateError('Logical timeline unavailable');
       }
       final client = _activeRoom.client;
+      _searchAccessSync = client.onSync.stream.listen((sync) {
+        if (canceled ||
+            !identical(_logicalTimeline, merged) ||
+            _admittedSearchRooms == null) {
+          return;
+        }
+        if (sync.rooms?.leave?.isNotEmpty == true ||
+            sync.accountData?.any((event) =>
+                    event.type == 'm.direct' ||
+                    event.type
+                        .startsWith(directConversationAssociationPrefix)) ==
+                true) {
+          _refreshLocalSearchRevision();
+        }
+      });
       _logicalEvents = client.onEvent.stream.listen((update) {
         if (canceled || !identical(_logicalTimeline, merged)) return;
         if (update.roomID == roomId ||
@@ -2592,6 +2713,13 @@ final class MatrixRoomLease
       });
       _logicalRoomState = client.onRoomState.stream.listen((update) {
         if (canceled || !identical(_logicalTimeline, merged)) return;
+        if (update.state.type == EventTypes.RoomMember &&
+            update.state.stateKey == client.userID &&
+            (update.roomId == roomId ||
+                _historyLeases.containsKey(update.roomId)) &&
+            _admittedSearchRooms != null) {
+          _refreshLocalSearchRevision();
+        }
         if (update.roomId == roomId &&
             const {
               EventTypes.RoomMember,
@@ -2622,6 +2750,9 @@ final class MatrixRoomLease
       _SdkGroupChatInfoGateway(this);
 
   Stream<void> get membershipChanges => owner.syncEvents;
+
+  Stream<void> get groupDetailsChanges =>
+      GroupRoomAuthority(_activeRoom).detailsChanges(membershipChanges);
 
   Future<void> updateConversationPreference(
     ConversationPreference preference,
@@ -3265,6 +3396,8 @@ final class MatrixRoomLease
     _logicalRoomState = null;
     unawaited(_logicalSync?.cancel());
     _logicalSync = null;
+    unawaited(_searchAccessSync?.cancel());
+    _searchAccessSync = null;
     for (final source in _historyLeases.values.toList()) {
       unawaited(source.cancel());
     }
@@ -3748,10 +3881,7 @@ final class _SdkRoomTimelineCapability
     // eagerly or mutating the SDK list used by its pagination cursors.
     sortTimelineChronologically(entries, (event) => event.originServerTs);
     if (!_lease._activeRoom.isDirectChat) {
-      final notices = deriveGroupJoinNotices(_membershipFacts(_timeline),
-          resolveName: (id) => _lease._activeRoom
-              .unsafeGetUserFromMemoryOrFallback(id)
-              .calcDisplayname());
+      final notices = _groupNotices();
       // Group using the existing policy. Notices precede messages at equal
       // timestamps, as in the non-windowed timeline. A cursor avoids shifting the
       // entire history for every membership notice.
@@ -3786,6 +3916,43 @@ final class _SdkRoomTimelineCapability
     _viewport!.update(entries);
   }
 
+  List<GroupJoinNotice> _groupNotices() {
+    String name(String id) => _lease._activeRoom
+        .unsafeGetUserFromMemoryOrFallback(id)
+        .calcDisplayname();
+    final notices = [
+      ...deriveGroupJoinNotices(_membershipFacts(_timeline), resolveName: name)
+    ];
+    Map<String, Event>? powerEvents;
+    for (final event in _timeline.events) {
+      if (event.type != groupMemberMuteEventType &&
+          event.type != EventTypes.RoomPowerLevels) {
+        continue;
+      }
+      if (event.redacted) continue;
+      var previous = event.prevContent;
+      final replaces = event.unsigned?['replaces_state'];
+      if (event.type == EventTypes.RoomPowerLevels &&
+          previous == null && replaces is String) {
+        powerEvents ??= {
+          for (final row in _timeline.events)
+            if (row.type == EventTypes.RoomPowerLevels &&
+                row.stateKey == '' && !row.redacted)
+              row.eventId: row,
+        };
+        previous = powerEvents[replaces]?.content;
+      }
+      final text = groupModerationNoticeText(
+          event.type, event.stateKey, event.content, previous, name);
+      if (text != null) {
+        notices.add(GroupJoinNotice(
+            eventId: event.eventId,
+            timestamp: event.originServerTs.toLocal(),
+            text: text));
+      }
+    }
+    return notices;
+  }
   Iterable<MembershipEventFacts> _membershipFacts(Timeline timeline) sync* {
     Map<String, ({String eventId, String senderId, DateTime timestamp})>
         retained;
@@ -4115,12 +4282,7 @@ final class _SdkRoomTimelineCapability
     // invite/join 成员事件属建房信令，不是"邀请加入群聊"。
     final notices = _lease._activeRoom.isDirectChat
         ? const <GroupJoinNotice>[]
-        : deriveGroupJoinNotices(
-            _membershipFacts(_timeline),
-            resolveName: (matrixUserId) => _lease._activeRoom
-                .unsafeGetUserFromMemoryOrFallback(matrixUserId)
-                .calcDisplayname(),
-          );
+        : _groupNotices();
     var noticesChanged = notices.length != _lastNotices.length;
     if (!noticesChanged) {
       for (var i = 0; i < notices.length; i++) {
@@ -4385,6 +4547,7 @@ final class _SdkRoomTimelineCapability
       isFlashPhoto: messageType == MessageTypes.Image &&
           event.content['flash']?.toString() == '1',
       isRecalled: event.redacted,
+      redactedByOther: event.redacted && event.redactedBecause?.senderId != event.senderId,
       replyToEventId: ((event.content['m.relates_to'] as Map?)?['m.in_reply_to']
               as Map?)?['event_id']
           ?.toString(),
@@ -4704,7 +4867,8 @@ final class _SdkRoomTimelineCapability
 
   bool _visibleAnchor(Event event) {
     final hidden = _lease.owner._localHistoryStore?.readFilter(_lease.roomId);
-    return !event.redacted &&
+    return _lease.canSearchHistorySource(_lease.roomId) &&
+        !event.redacted &&
         _visibleDateEvent(event, hidden) &&
         !(_windowHiddenFilter?.call(event.eventId, event.originServerTs) ??
             false);
@@ -4712,6 +4876,7 @@ final class _SdkRoomTimelineCapability
 
   Future<bool> _locateEvent(String eventId, int generation) async {
     final cancellation = _dateCancellation!.future;
+    if (!_lease.canSearchHistorySource(_lease.roomId)) return false;
     final loaded = eventById(eventId);
     if (loaded != null &&
         loaded.type != EventTypes.Encrypted &&
@@ -4741,11 +4906,65 @@ final class _SdkRoomTimelineCapability
             cancellation.then((_) => null),
           ]).timeout(const Duration(seconds: 3));
       final local = await readLocalAnchor();
-      if (_disposed || generation != _contextGeneration) return false;
+      if (_disposed ||
+          generation != _contextGeneration ||
+          !_lease.canSearchHistorySource(_lease.roomId)) {
+        return false;
+      }
       _ensureActive();
       if (local != null &&
           (local.room.id != room.id || !_visibleAnchor(local))) {
         return false;
+      }
+      if (local != null) {
+        Timeline? cached;
+        var adopted = false;
+        try {
+          cached = await Timeline.openLocalContext(
+              room: room,
+              eventId: eventId,
+              shouldContinue: () =>
+                  !_disposed &&
+                  !_lease.canceled &&
+                  !_lease.owner._accessRevoked &&
+                  generation == _contextGeneration,
+              onUpdate: () {
+                if (adopted &&
+                    !_disposed &&
+                    identical(_contextTimeline, cached)) {
+                  _onUpdate();
+                }
+              });
+          if (_disposed || generation != _contextGeneration) return false;
+          _ensureActive();
+          if (cached != null) {
+            await _enableSdkResidentWindow(cached);
+            final current = await readLocalAnchor();
+            if (_disposed || generation != _contextGeneration) return false;
+            _ensureActive();
+            final anchor = cached.events
+                .where((event) => event.eventId == eventId)
+                .firstOrNull;
+            if (room.membership != Membership.join ||
+                current == null ||
+                !identical(current.room, room) ||
+                !_visibleAnchor(current) ||
+                anchor == null ||
+                !_visibleAnchor(anchor)) {
+              return false;
+            }
+            _contextTimeline?.cancelSubscriptions();
+            _contextTimeline = cached;
+            _localContextOnly = false;
+            adopted = true;
+            _messageCache.clear();
+            _refreshAnchorWindow(eventId);
+            _onUpdate();
+            return true;
+          }
+        } finally {
+          if (!adopted) cached?.cancelSubscriptions();
+        }
       }
       Future<bool> adoptLocalFallback() async {
         if (local == null || _disposed || generation != _contextGeneration) {
@@ -5812,6 +6031,7 @@ final class _SdkGroupChatInfoGateway
         GroupChatInfoGateway,
         GroupChatInfoLocalGateway,
         GroupOwnershipGateway,
+        GroupMemberMuteGateway,
         GroupAnnouncementGateway,
         GroupChatInfoReloadGateway {
   @override
@@ -5912,13 +6132,10 @@ final class _SdkGroupChatInfoGateway
     final invitedById = {for (final user in invited) user.id: user};
     final authority = GroupRoomAuthority(room);
     final ownerId = authority.ownerId;
-    final adminIds = users
-        .where(
-          (user) =>
-              user.id != ownerId && room.getPowerLevelByUserId(user.id) >= 50,
-        )
-        .map((user) => user.id)
-        .toList();
+    final adminIds = {
+      for (final user in users) user.id,
+      if (room.client.userID case final String self) self,
+    }.where((id) => id != ownerId && room.getPowerLevelByUserId(id) >= 50).toList();
     final shared = room.getState(groupSettingsStateType)?.content ?? const {};
     final orderedUsers = [for (final id in order) userById[id]!];
     final activeIds = orderedUsers.map((user) => user.id).toSet();
@@ -6012,6 +6229,18 @@ final class _SdkGroupChatInfoGateway
   @override
   Future<void> leave() =>
       _withOperation(() => _lease.owner._remotePrivacy(room, room.leave));
+
+  @override
+  Future<void> muteMember(String userId, int seconds) =>
+      _withOperation(() async {
+        // Distinguish a fresh mute of the same duration from identical state.
+        await room.client.setRoomStateWithKey(
+          room.id,
+          groupMemberMuteEventType,
+          'member.$userId',
+          {'seconds': seconds, 'request_id': room.client.generateUniqueTransactionId()},
+        );
+      });
 
   @override
   Future<void> removeMembers(List<String> matrixUserIds) =>
@@ -10358,10 +10587,15 @@ final class MatrixSdkE2eeClient
 
   Future<void> _syncActiveClient(Client active) async {
     try {
-      await active.sync();
+      // The SDK loop applies updates. This foreground request checks the
+      // session without downloading the initial room state again on relogin.
+      await active.sync(
+        since: active.prevBatch,
+        filter: active.syncFilterId,
+        timeout: 0,
+      );
       _startRecentHistory(active);
-      await active.encryption?.keyManager
-          .uploadInboundGroupSessions(skipIfInProgress: true);
+      // The encrypted SDK backs up keys on processed sync events.
       _scheduleSyncProjection();
     } on MatrixException catch (error) {
       if (error.errcode == 'M_UNKNOWN_TOKEN' ||

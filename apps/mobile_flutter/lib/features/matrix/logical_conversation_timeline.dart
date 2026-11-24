@@ -97,9 +97,15 @@ final class LogicalConversationTimelineCapability
   Object get presentationRevision {
     final revisions = <Object>[
       for (final source in _sources.values)
-        source is RoomPresentationRevisionSource
-            ? (source as RoomPresentationRevisionSource).presentationRevision
-            : Object(),
+        (
+          source is RoomPresentationRevisionSource
+              ? (source as RoomPresentationRevisionSource).presentationRevision
+              : Object(),
+          _windowEnabled &&
+              _sources.length > 1 &&
+              source is RoomHistoryStatus &&
+              (source as RoomHistoryStatus).canLoadHistory
+        ),
     ];
     final previous = _sourceRevisions;
     if (previous == null ||
@@ -325,6 +331,9 @@ final class LogicalConversationTimelineCapability
   }
 
   bool _windowEnabled = false;
+  bool _readingSingleWindow = false;
+  List<RoomMessageViewModel>? _windowBeforeAttachment;
+  final _unfinishedEdges = <int, List<RoomTimelineCapability>>{};
   RoomTimelineViewport<RoomMessageViewModel>? _mergedWindow;
   RoomWindowedTimelineSource? get _singleWindow => _windowEnabled &&
           _sources.length == 1 &&
@@ -392,15 +401,17 @@ final class LogicalConversationTimelineCapability
   @override
   bool selectAnchor(String id) {
     _windowRevision++;
-    return _singleWindow?.selectAnchor(id) ??
-        _mergedWindow?.anchor(id) ??
-        false;
+    final found =
+        _singleWindow?.selectAnchor(id) ?? _mergedWindow?.anchor(id) ?? false;
+    if (found && _singleWindow != null) _readingSingleWindow = true;
+    return found;
   }
 
   @override
   void selectEarlier({String? retainEventId}) {
     _windowRevision++;
     if (_singleWindow != null) {
+      _readingSingleWindow = true;
       _singleWindow!.selectEarlier(retainEventId: retainEventId);
     } else {
       _mergedWindow?.earlier(retainEventId: retainEventId);
@@ -412,6 +423,7 @@ final class LogicalConversationTimelineCapability
     _windowRevision++;
     if (_singleWindow != null) {
       _singleWindow!.selectLater(retainEventId: retainEventId);
+      _readingSingleWindow = _singleWindow!.hasLaterWindow;
     } else {
       _mergedWindow?.later(retainEventId: retainEventId);
     }
@@ -420,6 +432,7 @@ final class LogicalConversationTimelineCapability
   @override
   void pinWindow() {
     _windowRevision++;
+    if (_singleWindow != null) _readingSingleWindow = true;
     _singleWindow?.pinWindow();
     _mergedWindow?.pin();
   }
@@ -441,6 +454,9 @@ final class LogicalConversationTimelineCapability
     if (_sources.containsKey(roomId)) {
       if (identical(_sources[roomId], source)) return;
       throw StateError('Conversation source already attached');
+    }
+    if (_singleWindow != null && _readingSingleWindow) {
+      _windowBeforeAttachment = _primary.snapshot();
     }
     _sources[roomId] = source;
     if (_windowEnabled) {
@@ -500,7 +516,22 @@ final class LogicalConversationTimelineCapability
       _publishedStamp = stamp;
       return _publishedRows = rows;
     }
-    window.update(rows);
+    final starts = <int>[];
+    if (_unfinishedEdges.isNotEmpty) {
+      for (var i = 1; i < rows.length; i++) {
+        final time = rows[i].timestamp.microsecondsSinceEpoch;
+        if (_unfinishedEdges.containsKey(time) &&
+            rows[i - 1].timestamp.microsecondsSinceEpoch != time) {
+          starts.add(i);
+        }
+      }
+    }
+    window.update(rows, sectionStarts: starts);
+    final retained = _windowBeforeAttachment;
+    if (retained != null) {
+      _windowBeforeAttachment = null;
+      window.retainWindow(retained);
+    }
     _publishedStamp = stamp;
     return _publishedRows = window.snapshot();
   }
@@ -511,18 +542,31 @@ final class LogicalConversationTimelineCapability
       ..clear()
       ..addAll(_sourceHints);
     final events = <String, RoomMessageViewModel>{};
+    _unfinishedEdges.clear();
     for (final entry in _sources.entries) {
       if (_windowEnabled && entry.value is RoomWindowedTimelineSource) {
         entry.value
             .snapshot(); // Refresh authoritative references before merging.
       }
+      DateTime? oldest;
       for (final event
           in _windowEnabled && entry.value is RoomWindowedTimelineSource
               ? (entry.value as RoomWindowedTimelineSource).allMessages
               : entry.value.snapshot()) {
+        if (oldest == null || event.timestamp.isBefore(oldest)) {
+          oldest = event.timestamp;
+        }
         if (events.containsKey(event.id)) continue;
         events[event.id] = event;
         _eventSources[event.id] = entry.key;
+      }
+      final source = entry.value;
+      if (_windowEnabled &&
+          _sources.length > 1 &&
+          oldest != null &&
+          source is RoomHistoryStatus &&
+          (source as RoomHistoryStatus).canLoadHistory) {
+        (_unfinishedEdges[oldest.microsecondsSinceEpoch] ??= []).add(source);
       }
     }
     _sourceIndexReady = true;
@@ -621,38 +665,56 @@ final class LogicalConversationTimelineCapability
     }
   }
 
+  Iterable<RoomTimelineCapability> get _olderSources {
+    final window = _mergedWindow;
+    final edge = window?.firstInSection?.timestamp.microsecondsSinceEpoch;
+    final owners = _unfinishedEdges[edge];
+    if (owners != null) return owners;
+    // There is no earlier cursor in this archived section. Sources across
+    // a newer gap cannot supply an older neighbor for the reader.
+    if (window?.firstInNewerSection != null) return const [];
+    return _sources.values;
+  }
+
+  Iterable<RoomTimelineCapability> get _newerGapSources =>
+      _unfinishedEdges[_mergedWindow
+          ?.firstInNewerSection?.timestamp.microsecondsSinceEpoch] ??
+      const [];
+
+  bool _canPageOlder(RoomTimelineCapability source) =>
+      source is! RoomHistoryStatus ||
+      (source as RoomHistoryStatus).canLoadHistory;
+
   @override
-  bool get canLoadHistory =>
-      !_disposed &&
-      _sources.values.any((source) =>
-          source is! RoomHistoryStatus ||
-          (source as RoomHistoryStatus).canLoadHistory);
+  bool get canLoadHistory => !_disposed && _olderSources.any(_canPageOlder);
   @override
   Future<void> loadHistory() async {
     _checkActive();
-    // Future.wait waits for all sources and propagates failure; a failed source
-    // must never be presented as exhausted merely because another source loaded.
-    await Future.wait(_sources.values
-        .where((source) =>
-            source is! RoomHistoryStatus ||
-            (source as RoomHistoryStatus).canLoadHistory)
-        .map((source) => source.loadHistory()));
+    final sources = _olderSources.where(_canPageOlder).toList();
+    await Future.wait(sources.map((source) => source.loadHistory()));
     _checkActive();
   }
 
   @override
   bool get hasFutureHistory =>
       !_disposed &&
-      _sources.values.any((source) =>
-          source is RoomFutureHistoryStatus &&
-          (source as RoomFutureHistoryStatus).hasFutureHistory);
+      (_newerGapSources.any(_canPageOlder) ||
+          _sources.values
+              .whereType<RoomFutureHistoryStatus>()
+              .any((source) => source.hasFutureHistory));
   @override
   Future<void> loadFutureHistory() async {
     _checkActive();
-    await Future.wait(_sources.values
-        .whereType<RoomFutureHistoryStatus>()
-        .where((source) => source.hasFutureHistory)
-        .map((source) => source.loadFutureHistory()));
+    final newer = _newerGapSources.where(_canPageOlder).toList();
+    if (newer.isNotEmpty) {
+      // The right boundary belongs to newer rooms with backward cursors.
+      await Future.wait(newer.map((source) => source.loadHistory()));
+    } else {
+      await Future.wait(_sources.values
+          .whereType<RoomFutureHistoryStatus>()
+          .where((source) => source.hasFutureHistory)
+          .map((source) => source.loadFutureHistory()));
+    }
     _checkActive();
   }
 
@@ -838,6 +900,8 @@ final class LogicalConversationTimelineCapability
   void selectLatest() {
     _windowRevision++;
     _checkActive();
+    _readingSingleWindow = false;
+    _windowBeforeAttachment = null;
     cancelPendingEventLookup();
     cancelPendingDateLookup();
     for (final source in _dates) {

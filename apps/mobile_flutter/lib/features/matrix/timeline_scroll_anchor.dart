@@ -101,7 +101,10 @@ class _AnchoredTimelineListState extends State<AnchoredTimelineList> {
         !widget.controller.position.isScrollingNotifier.value;
     if (!readingHistory &&
         _centerId != null &&
-        widget.eventIds.contains(_centerId)) {
+        widget.eventIds.contains(_centerId) &&
+        (!widget.controller.hasClients ||
+            !widget.controller.position.isScrollingNotifier.value ||
+            _sameOrderAroundCenter(oldWidget.eventIds, widget.eventIds))) {
       final oldLeading = oldWidget.eventIds.firstOrNull == _centerId
           ? oldWidget.padding.bottom
           : 0.0;
@@ -174,6 +177,23 @@ class _AnchoredTimelineListState extends State<AnchoredTimelineList> {
       _correctLayoutPosition(widget.controller.position, 0,
           originRebase: false);
     }
+  }
+
+  // An edge-only addition leaves distances to the existing origin unchanged.
+  // Filling a gap inside a page can move the reader even if the origin survives.
+  bool _sameOrderAroundCenter(List<String> oldIds, List<String> newIds) {
+    final oldOrigin = oldIds.indexOf(_centerId!);
+    final newOrigin = newIds.indexOf(_centerId!);
+    if (oldOrigin < 0 || newOrigin < 0) return false;
+    for (var i = oldOrigin - 1, j = newOrigin - 1; i >= 0 && j >= 0; i--, j--) {
+      if (oldIds[i] != newIds[j]) return false;
+    }
+    for (var i = oldOrigin + 1, j = newOrigin + 1;
+        i < oldIds.length && j < newIds.length;
+        i++, j++) {
+      if (oldIds[i] != newIds[j]) return false;
+    }
+    return true;
   }
 
   @override

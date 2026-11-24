@@ -477,6 +477,21 @@ final class BusinessApiClient
 
   @override
   Future<void> logoutBusiness() => logout();
+
+  @override
+  Future<bool?> fetchRegistrationInvitationRequired() async {
+    try {
+      final response = await _client
+          .get(_uri('/auth/registration-policy'))
+          .timeout(_httpTimeout);
+      if (response.statusCode == 404) return true; // Older servers require a code.
+      final required = _decode(response)['invitation_required'];
+      return required is bool ? required : null;
+    } on Exception {
+      return null;
+    }
+  }
+
   @override
   Future<InvitationValidationResult> validateInvitation(
     String invitationCode,
@@ -544,8 +559,9 @@ final class BusinessApiClient
     required String password,
     required String invitationCode,
   }) async {
+    final code = invitationCode.trim();
     final operation =
-        'register:${username.trim().toLowerCase()}:${email.trim().toLowerCase()}:$invitationCode';
+        'register:${username.trim().toLowerCase()}:${email.trim().toLowerCase()}:$code';
     final response = await _client.post(
       _uri('/auth/register'),
       headers: {
@@ -558,7 +574,7 @@ final class BusinessApiClient
         if (nickname != null) 'nickname': nickname,
         'email': email,
         'password': password,
-        'invitation_code': invitationCode,
+        if (code.isNotEmpty) 'invitation_code': code,
       }),
     );
     final body = _decode(response);
@@ -855,6 +871,21 @@ final class BusinessApiClient
   @override
   Future<String?> currentMatrixUserId() async =>
       (await sessionStore.session())?.matrixUserId;
+  Future<Set<String>> activatedChatTools() async {
+    final response = await getJson('/tools/activations');
+    return {
+      for (final tool in response['tools'] as List)
+        if (tool['activated'] == true) tool['id'] as String,
+    };
+  }
+
+  Future<String> activateChatTool(String code) async {
+    final result = await postJson('/tools/activate', {'code': code},
+        idempotencyKey: newIdempotencyKey());
+    if (result['activated'] != true) throw const FormatException();
+    return result['id'] as String;
+  }
+
   Future<Map<String, dynamic>> caibiBalance() => getJson('/ledger/balances/me');
   Future<Map<String, dynamic>> ledgerTransactions({
     String? kind,
@@ -2308,7 +2339,8 @@ final class BusinessApiClient
     required String password,
     required String invitationCode,
   }) async {
-    final operation = 'register-phone:$username:$phone:$invitationCode';
+    final code = invitationCode.trim();
+    final operation = 'register-phone:$username:$phone:$code';
     final response = await _client
         .post(
           _uri('/auth/register'),
@@ -2322,7 +2354,7 @@ final class BusinessApiClient
             if (nickname != null) 'nickname': nickname,
             'phone': phone,
             'password': password,
-            'invitation_code': invitationCode,
+            if (code.isNotEmpty) 'invitation_code': code,
           }),
         )
         .timeout(_httpTimeout);
@@ -2406,7 +2438,7 @@ final class BusinessApiClient
             'phone': phone,
             'code': code,
             'allow_invitation_continuation': true,
-            if (invitationCode.isNotEmpty) 'invitation_code': invitationCode,
+            if (invitationCode.trim().isNotEmpty) 'invitation_code': invitationCode.trim(),
             if (termsAccepted) 'terms_accepted': true,
             'device_key': deviceKey,
             'device_name': deviceName,
@@ -2421,7 +2453,7 @@ final class BusinessApiClient
       }
       final ticket = _invitationTicket(body);
       invitationTicket = ticket;
-      if (invitationCode.trim().isEmpty) {
+      if (invitationCode.trim().isEmpty && body['invitation_required'] != false) {
         throw phone_contracts.PhoneInvitationContinuationRequired(
           ticket: ticket,
           issue: phone_contracts.PhoneInvitationIssue.required,
@@ -2538,7 +2570,7 @@ final class BusinessApiClient
           body: jsonEncode({
             'phone': phone,
             'invitation_ticket': invitationTicket,
-            'invitation_code': invitationCode,
+            if (invitationCode.trim().isNotEmpty) 'invitation_code': invitationCode.trim(),
             'terms_accepted': termsAccepted,
             'device_key': deviceKey,
             'device_name': deviceName,

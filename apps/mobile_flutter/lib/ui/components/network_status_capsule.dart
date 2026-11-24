@@ -65,21 +65,23 @@ final class WeChatNetworkStatusCapsule extends StatelessWidget {
           valueListenable: hub.status,
           builder: (context, status, _) {
             final label = switch (status) {
+              AppConnectionStatus.loadingAccount => '正在加载账号数据',
               AppConnectionStatus.offline => '网络不可用，联网后自动重试',
-              AppConnectionStatus.connecting =>
-                showConnecting ? '正在连接…' : null,
+              AppConnectionStatus.connecting => showConnecting ? '正在连接…' : null,
               AppConnectionStatus.serviceUnavailable => '服务暂时不可用',
               _ => null,
             };
             if (label == null) return const SizedBox.shrink();
+            final busy = status == AppConnectionStatus.connecting ||
+                status == AppConnectionStatus.loadingAccount;
             return Semantics(
                 liveRegion: true,
                 label: label,
                 child: NetworkStatusCapsule(
                     key: const Key('network-status-capsule'),
                     label: label,
-                    reconnecting: status == AppConnectionStatus.connecting,
-                    disabled: status == AppConnectionStatus.connecting,
+                    reconnecting: busy,
+                    disabled: busy,
                     onRetry: () => unawaited(hub.retry().catchError((_) {}))));
           });
 }

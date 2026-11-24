@@ -1,3 +1,4 @@
+import '../contacts/member_selection_list.dart';
 import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
@@ -289,10 +290,7 @@ class _ExcludedPeopleState extends State<_ExcludedPeoplePage> {
                 child: const Text('完成'))),
         child: SafeArea(
             child: Column(children: [
-          Padding(
-              padding: const EdgeInsets.all(12),
-              child: CupertinoSearchTextField(
-                  onChanged: (v) => setState(() => _query = v))),
+          MemberSelectionSearch(onChanged: (v) => setState(() => _query = v)),
           Expanded(child: Builder(builder: (context) {
             final contacts = _contacts
                 .where((c) => '${c.displayName} ${c.username}'
@@ -316,21 +314,15 @@ class _ExcludedPeopleState extends State<_ExcludedPeoplePage> {
             }
             return ListView(children: [
               for (final c in contacts)
-                CupertinoListTile(
+                MemberSelectionRow(
                   key: ValueKey('exclude-${c.userId}'),
-                  leading: UserAvatar(
+                  avatar: UserAvatar(
                       nickname: c.displayName,
                       fallbackSeed: c.userId,
                       avatarUrl: c.avatarUrl,
-                      size: 36),
-                  title: Text(c.displayName),
-                  trailing: Icon(
-                      _selected.contains(c.userId)
-                          ? CupertinoIcons.check_mark_circled_solid
-                          : CupertinoIcons.circle,
-                      color: _selected.contains(c.userId)
-                          ? WeChatColors.brandPrimary
-                          : CupertinoColors.systemGrey),
+                      size: WeChatDimensions.contactAvatar),
+                  title: c.displayName,
+                  selected: _selected.contains(c.userId),
                   onTap: () => setState(() {
                     if (!_selected.remove(c.userId)) {
                       _selected.add(c.userId);

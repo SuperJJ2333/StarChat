@@ -641,6 +641,8 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
   Future<ProfileRepository>? _chatIdentityCacheLoad;
   late final UserDisplayNameResolver _sharedDisplayNameResolver =
       ContactBackedUserDisplayNameResolver(
+    identityFor: (id, name) =>
+        _chatIdentityCache?.resolveIdentity(matrixUserId: id, displayName: name),
     contactFor: (id) {
       for (final contact
           in _chatIdentityCache?.contacts ?? <ContactSummary>[]) {

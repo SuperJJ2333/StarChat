@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:math' show min;
 import 'package:matrix/src/database/database_api.dart';
 import 'package:matrix/src/database/sqflite_box.dart';
+import 'package:matrix/src/database/timeline_maintenance_task.dart';
 import 'package:sqflite_common/sqflite.dart';
 
 /// Additive ordering metadata. Bodies and the legacy migration source remain
@@ -39,8 +41,8 @@ class TimelineIdStore {
   static const membershipTable = 'matrix_timeline_legacy_membership';
   static const tombstoneTable = 'matrix_timeline_legacy_tombstones';
   final _collectible = <String>{};
-  final _collecting = <String, Future<void>>{};
-  final Map<String, Future<void>> _preparing = {};
+  final _collecting = <String, TimelineMaintenanceTask>{};
+  final _preparing = <String, TimelineMaintenanceTask>{};
   Future<void> _maintenanceTail = Future.value();
   final _closedSignal = Completer<void>();
   final Set<_SqlSnapshot> _leases = {};
@@ -53,16 +55,13 @@ class TimelineIdStore {
     Error.throwWithStackTrace(failure.error, failure.stack);
   }
 
-  Future<void> _observeMaintenance(Future<void> task) async {
-    try {
-      await task;
-    } on TimelineStorageClosed {
-      return;
-    } catch (error, stack) {
+  Future<void> _observeMaintenance(TimelineMaintenanceTask task) async {
+    final failure = await task.settled;
+    if (failure != null && failure.error is! TimelineStorageClosed) {
       _maintenanceFailure = (
         error: StateError(
-            'Timeline metadata maintenance failed (${error.runtimeType})'),
-        stack: stack
+            'Timeline metadata maintenance failed (${failure.error.runtimeType})'),
+        stack: failure.stackTrace
       );
     }
   }
@@ -165,16 +164,18 @@ class TimelineIdStore {
           _ready.add(key);
           return;
         }
-        await pending;
+        await pending.result();
       });
     }
-    return _preparing.putIfAbsent(key, () {
-      final task = _maintenanceTail.then((_) => _prepare(key));
-      _maintenanceTail = task.catchError((Object _) {});
-      return task.whenComplete(() {
-        unawaited(_preparing.remove(key));
-      });
+    final task = _preparing.putIfAbsent(key, () {
+      final task = TimelineMaintenanceTask(
+          _maintenanceTail.then((_) => _prepare(key)).whenComplete(() {
+        _preparing.remove(key);
+      }));
+      _maintenanceTail = task.settled.then<void>((_) {});
+      return task;
     });
+    return task.result();
   }
 
   /// Establish old-source + revisioned delta authority without awaiting copy.
@@ -791,6 +792,102 @@ class TimelineIdStore {
 
   final _membershipHints = <(String, String), ({int epoch, int? seq})>{};
 
+  // Keep only the two most recent native ID pages across the whole database.
+  // A body's availability and a tombstone's visibility belong to each read.
+  final _legacyRanges =
+      <({_LegacyRangeOrigin origin, TimelineLegacyPage page})>[];
+  int _legacyRangeGeneration = 0;
+
+  Future<(String?, String?)> _legacyAccount() async {
+    final row = (await sql.rawQuery(
+            "SELECT (SELECT v FROM box_client WHERE k='user_id') AS user_id, "
+            "(SELECT v FROM box_client WHERE k='device_id') AS device_id"))
+        .single;
+    return (row['user_id'] as String?, row['device_id'] as String?);
+  }
+
+  TimelineLegacyPage? _coveredLegacyPage(_LegacyRangeOrigin origin,
+      int start, int limit, bool reverse) {
+    final pages = [
+      for (final range in _legacyRanges)
+        if (range.origin == origin) range.page
+    ];
+    if (pages.isEmpty) return null;
+    int? end;
+    for (final page in pages) {
+      if (!page.hasMore) end = page.start + page.ids.length;
+    }
+    final first = reverse && end != null ? min(start, end - 1) : start;
+    final count = reverse
+        ? min(limit, first + 1)
+        : end == null
+            ? limit
+            : (end - start).clamp(0, limit);
+    final ids = <String>[];
+    for (var i = 0; i < count; i++) {
+      final ordinal = reverse ? first - i : first + i;
+      String? id;
+      for (final page in pages) {
+        final offset = ordinal - page.start;
+        if (offset >= 0 && offset < page.ids.length) {
+          id = page.ids[offset];
+          break;
+        }
+      }
+      if (id == null) return null;
+      ids.add(id);
+    }
+    return TimelineLegacyPage(ids,
+        start: first,
+        hasMore: reverse ? first >= count : end == null || start + count < end);
+  }
+
+  Future<TimelineLegacyPage> _legacySnapshotPage(String key, int epoch,
+      String source, int start, int limit, bool reverse, int preceding,
+      (String?, String?)? snapshotAccount) async {
+    if (legacyPageReader == null) {
+      return _legacyPage(key, source,
+          start: start, limit: limit, reverse: reverse);
+    }
+    final generation = _legacyRangeGeneration;
+    final account = await _gate(_legacyAccount);
+    _legacyRanges.removeWhere((range) => range.origin.account != account);
+    if (snapshotAccount != null && snapshotAccount != account) {
+      throw StateError('Legacy timeline account changed');
+    }
+    final origin = (fragment: key, epoch: epoch, source: source, account: account);
+    final covered = _coveredLegacyPage(origin, start, limit, reverse);
+    if (covered != null) {
+      if (await _gate(() => _sourceIdentity(key)) != source) {
+        throw StateError('Legacy timeline source changed');
+      }
+      return covered;
+    }
+    if (reverse) {
+      return _legacyPage(key, source, start: start, limit: limit, reverse: true);
+    }
+    // A local context has already forked at this ordinal in both directions.
+    // One forward worker can fetch both sides of the verified anchor.
+    final extra = min(preceding, start);
+    final page = await _legacyPage(key, source,
+        start: start - extra, limit: limit + extra);
+    if (await _gate(_legacyAccount) != account) {
+      throw StateError('Legacy timeline account changed');
+    }
+    if (generation == _legacyRangeGeneration &&
+        page.ids.isNotEmpty && page.ids.length <= 256) {
+      if (_legacyRanges.length == 2) _legacyRanges.removeAt(0);
+      _legacyRanges.add((
+        origin: origin,
+        page: TimelineLegacyPage(List.unmodifiable(page.ids),
+            start: page.start, hasMore: page.hasMore)
+      ));
+    }
+    if (extra == 0) return page;
+    return TimelineLegacyPage(page.ids.skip(extra).toList(),
+        start: start, hasMore: page.hasMore);
+  }
+
   Future<TimelineLegacyPage> _legacyPage(String key, String source,
       {int start = 0,
       int limit = 256,
@@ -915,6 +1012,10 @@ class TimelineIdStore {
           direction,
           legacyCount:
               state['migration_state'] == 'copying' ? legacyBoundary : null,
+          legacyAccount: legacyPageReader != null &&
+                  state['migration_state'] == 'copying'
+              ? await _legacyAccount()
+              : null,
           sourceIdentity: state['source_identity'] as String?);
       _leases.add(handle);
       return handle;
@@ -1037,7 +1138,8 @@ class TimelineIdStore {
       int head,
       int limit,
       TimelineIdDirection direction,
-      int? legacyCount) async {
+      int? legacyCount,
+      {int preceding = 0, (String?, String?)? snapshotAccount}) async {
     final newer = direction == TimelineIdDirection.newer;
     final comparison = newer ? '<' : '>';
     final order = newer ? 'DESC' : 'ASC';
@@ -1057,11 +1159,10 @@ class TimelineIdStore {
         final bases = await _gate(() => sql.query(baseTable,
             where: 'fragment_key=? AND epoch=?', whereArgs: [key, epoch]));
         final source = bases.single['source_identity'] as String;
-        final page = await _legacyPage(key, source,
-            start:
-                newer ? cursor - 1 : (cursor + 1).clamp(0, legacyBoundary - 1),
-            limit: remaining,
-            reverse: newer);
+        final start =
+            newer ? cursor - 1 : (cursor + 1).clamp(0, legacyBoundary - 1);
+        final page = await _legacySnapshotPage(key, epoch, source, start,
+            remaining, newer, preceding, snapshotAccount);
         final deleted = page.ids.isEmpty
             ? <Map<String, Object?>>[]
             : await _gate(() => sql.rawQuery(
@@ -1128,14 +1229,16 @@ class TimelineIdStore {
 
   /// Called only after independent retained-search authority is ready. Each
   /// transaction removes <=256 metadata rows and releases the gate afterwards.
-  Future<void> collectGarbage(String key) {
+  Future<void> collectGarbage(String key) => _garbageTask(key).result();
+
+  TimelineMaintenanceTask _garbageTask(String key) {
     _check();
     _collectible.add(key);
     return _collecting.putIfAbsent(
         key,
-        () => _collect(key).whenComplete(() {
-              unawaited(_collecting.remove(key));
-            }));
+        () => TimelineMaintenanceTask(_collect(key).whenComplete(() {
+              _collecting.remove(key);
+            })));
   }
 
   Future<void> _collect(String key) async {
@@ -1216,7 +1319,7 @@ class TimelineIdStore {
 
   void scheduleGarbage(String key) {
     if (_closed) return;
-    unawaited(_observeMaintenance(collectGarbage(key)));
+    unawaited(_observeMaintenance(_garbageTask(key)));
   }
 
   void _released(String key) {
@@ -1231,6 +1334,8 @@ class TimelineIdStore {
   Future<void> clear() async {
     _ready.clear();
     _membershipHints.clear();
+    _legacyRangeGeneration++;
+    _legacyRanges.clear();
     _collectible.clear();
     for (final lease in _leases.toList()) {
       lease.dispose();
@@ -1250,14 +1355,14 @@ class TimelineIdStore {
 
   Future<void> close() async {
     _closed = true;
+    _legacyRanges.clear();
     if (!_closedSignal.isCompleted) _closedSignal.complete();
     for (final lease in _leases.toList()) {
       lease.dispose();
     }
     await Future.wait(
         [_foregroundPageTail, _foregroundMembershipTail, _optionalPreviewTail]);
-    await Future.wait(
-        _preparing.values.map((f) => f.catchError((Object _) {})));
+    await _maintenanceTail;
     await Future.wait(_collecting.values.toList().map(_observeMaintenance));
     _reportMaintenanceFailure();
   }
@@ -1273,28 +1378,61 @@ class _BatchOrder {
   final changed = <String, ({int seq, int count})?>{};
 }
 
+typedef _LegacyRangeOrigin = ({
+  String fragment,
+  int epoch,
+  String source,
+  (String?, String?) account
+});
+
+/// Opening an anchored context also needs the adjacent newer page. Other
+/// snapshot implementations keep their ordinary paging behavior.
+Future<TimelineIdPage> readLocalContextOlderPage(
+    TimelineIdSnapshot snapshot, int limit) {
+  if (snapshot is _SqlSnapshot && limit * 2 + 1 <= 256) {
+    return snapshot._next(limit, preceding: limit + 1);
+  }
+  return snapshot.next(limit: limit);
+}
+
 class _SqlSnapshot implements TimelineIdSnapshot {
   _SqlSnapshot(this.store, this.key, this.epoch, this.revision, this.tail,
       this.length, this.cursor, this.head, this.direction,
-      {this.legacyCount, this.sourceIdentity});
+      {this.legacyCount, this.sourceIdentity, this.legacyAccount});
   final TimelineIdStore store;
   final String key;
   final int epoch, revision, tail, head;
   final TimelineIdDirection direction;
   final int? legacyCount;
   final String? sourceIdentity;
+  final (String?, String?)? legacyAccount;
   @override
   final int length;
   int cursor;
   bool _disposed = false;
   TimelineIdPage? _pending;
+
+  Future<void> _checkLegacyAccount() async {
+    if (legacyAccount != null &&
+        legacyAccount != await store._gate(store._legacyAccount)) {
+      throw StateError('Legacy timeline account changed');
+    }
+  }
+
   @override
-  Future<TimelineIdPage> next({int limit = 30}) async {
+  Future<TimelineIdPage> next({int limit = 30}) => _next(limit);
+
+  Future<TimelineIdPage> _next(int limit, {int preceding = 0}) async {
     if (limit < 1 || limit > 256) throw RangeError.range(limit, 1, 256);
     store._check();
     if (_disposed) throw TimelineSnapshotDisposed();
-    if (_pending != null) return _pending!;
     return (() async {
+      final pending = _pending;
+      if (pending != null) {
+        if (legacyAccount != null) await _checkLegacyAccount();
+        if (_disposed) throw TimelineSnapshotDisposed();
+        return pending;
+      }
       if (_disposed) throw TimelineSnapshotDisposed();
       final newer = direction == TimelineIdDirection.newer;
       if (legacyCount != null &&
@@ -1302,7 +1440,9 @@ class _SqlSnapshot implements TimelineIdSnapshot {
         throw StateError('Legacy timeline source changed');
       }
       final rows = await store._snapshotRows(
-          key, epoch, cursor, tail, head, limit, direction, legacyCount);
+          key, epoch, cursor, tail, head, limit, direction, legacyCount,
+          preceding: preceding, snapshotAccount: legacyAccount);
+      if (legacyAccount != null) await _checkLegacyAccount();
       store._check();
       if (_disposed) throw TimelineSnapshotDisposed();
       final end =
@@ -1327,7 +1467,8 @@ class _SqlSnapshot implements TimelineIdSnapshot {
     if (_disposed) throw TimelineSnapshotDisposed();
     final lease = _SqlSnapshot(
         store, key, epoch, revision, tail, length, cursor, head, direction,
-        legacyCount: legacyCount, sourceIdentity: sourceIdentity);
+        legacyCount: legacyCount, sourceIdentity: sourceIdentity,
+        legacyAccount: legacyAccount);
     store._leases.add(lease);
     return lease;
   }
@@ -1340,6 +1481,7 @@ class _SqlSnapshot implements TimelineIdSnapshot {
     if (_disposed) throw TimelineSnapshotDisposed();
     return (() async {
       if (_disposed) throw TimelineSnapshotDisposed();
+      if (legacyAccount != null) await _checkLegacyAccount();
       var rows = await store.sql.rawQuery(
           'SELECT seq FROM ${TimelineIdStore.idTable} '
           'WHERE fragment_key=? AND epoch=? AND event_id=? AND seq>=? AND seq<=? '
@@ -1373,12 +1515,14 @@ class _SqlSnapshot implements TimelineIdSnapshot {
                 {'seq': found}
               ];
       }
+      if (legacyAccount != null) await _checkLegacyAccount();
       store._check();
       if (_disposed) throw TimelineSnapshotDisposed();
       if (rows.isEmpty) throw const TimelineAnchorUnavailable();
       final lease = _SqlSnapshot(store, key, epoch, revision, tail, length,
           rows.single['seq'] as int, head, direction,
-          legacyCount: legacyCount, sourceIdentity: sourceIdentity);
+          legacyCount: legacyCount, sourceIdentity: sourceIdentity,
+          legacyAccount: legacyAccount);
       store._leases.add(lease);
       return lease;
     })();

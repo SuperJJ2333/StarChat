@@ -2697,6 +2697,27 @@ SELECT v FROM "$_timelineFragmentsBoxName" WHERE k = ?
     }
   }
 
+  /// Native retained search may still be indexing older fragments. This
+  /// point lookup never initializes an index or reads the legacy ID array.
+  Future<bool> needsRecentSearchFragment(Room room) async {
+    final sql = database;
+    final retained = _retainedSearch;
+    if (sql == null ||
+        retained == null ||
+        retained.hasPrepared(room.id) ||
+        _timelineOrder == null) {
+      return false;
+    }
+    return _searchRead(() async {
+      final rows = await sql.query(RetainedSearchStore.states,
+          columns: ['ready'],
+          where: 'room_id=?',
+          whereArgs: [room.id],
+          limit: 1);
+      return rows.isEmpty || rows.single['ready'] != 1;
+    });
+  }
+
   /// Capture the current synced timeline once. Ordinary head appends do not
   /// shift subsequent search pages; a removed anchor invalidates the query.
   Future<MatrixSearchEventIds> openSearchEventIds(Room room,

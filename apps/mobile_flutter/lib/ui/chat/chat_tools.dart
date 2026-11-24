@@ -52,14 +52,15 @@ final class ChatToolRegistry {
 /// 工具面板：展示注册表中的聊天工具；空态给出引导文案。
 /// 面板本身不含业务，扩展新工具零改动（注册即生效）。
 final class ChatToolsPanel extends StatelessWidget {
-  const ChatToolsPanel({super.key, this.onToolSelected});
+  const ChatToolsPanel({super.key, this.onToolSelected, this.tools});
+  final List<ChatTool>? tools;
 
   /// 点击某个工具后回调（默认先关闭面板再执行工具 onTap，由外层决定）。
   final ValueChanged<ChatTool>? onToolSelected;
 
   @override
   Widget build(BuildContext context) {
-    final tools = ChatToolRegistry.tools;
+    final tools = this.tools ?? ChatToolRegistry.tools;
     return SizedBox(
       key: const Key('chat-tools-panel'),
       height: 232,

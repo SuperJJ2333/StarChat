@@ -8,6 +8,8 @@ import '../../ui/components/modern_action_button.dart';
 import '../../ui/components/user_avatar.dart';
 import '../../ui/foundation/changliao_icons.dart';
 import 'group_chat_controller.dart';
+import '../contacts/member_directory_service.dart';
+import '../contacts/member_selection_list.dart';
 
 final class GroupChatPage extends StatefulWidget {
   const GroupChatPage({
@@ -52,6 +54,7 @@ final class _GroupChatPageState extends State<GroupChatPage> {
   @override
   Widget build(BuildContext context) {
     final state = widget.controller.state;
+    final byId = {for (final c in state.contacts) c.matrixUserId: c};
     return WeChatPageScaffold.navigation(
       navigationBar: CupertinoNavigationBar(
           backgroundColor: WeChatColors.navigationBackground(context),
@@ -84,32 +87,24 @@ final class _GroupChatPageState extends State<GroupChatPage> {
                         ),
                       ),
                       Expanded(
-                        child: ListView.builder(
-                          itemCount: state.contacts.length,
-                          itemBuilder: (_, index) {
-                            final contact = state.contacts[index];
-                            final selected = state.selectedMatrixUserIds
-                                .contains(contact.matrixUserId);
-                            return CupertinoListTile(
-                              leading: UserAvatar(
-                                nickname: contact.displayName,
-                                fallbackSeed: contact.username,
-                                avatarUrl: contact.avatarUrl,
-                                size: 40,
-                              ),
-                              title: Text(contact.displayName),
-                              trailing: Icon(
-                                selected
-                                    ? CupertinoIcons.check_mark_circled_solid
-                                    : CupertinoIcons.circle,
-                                color: selected
-                                    ? CupertinoColors.activeGreen
-                                    : CupertinoColors.systemGrey,
-                              ),
-                              onTap: () => widget.controller
-                                  .toggle(contact.matrixUserId),
-                            );
-                          },
+                        child: MemberSelectionList(
+                          entries: [
+                            for (final c in state.contacts)
+                              MemberDirectoryEntry(
+                                  userId: c.matrixUserId,
+                                  remark: c.remark,
+                                  nickname: c.nickname,
+                                  username: c.username)
+                          ],
+                          placeholder: '搜索好友',
+                          emptyText: '未找到好友',
+                          selectedIds: state.selectedMatrixUserIds,
+                          avatarBuilder: (e) => UserAvatar(
+                              nickname: e.displayName,
+                              fallbackSeed: byId[e.userId]!.username,
+                              avatarUrl: byId[e.userId]!.avatarUrl,
+                              size: WeChatDimensions.contactAvatar),
+                          onTap: (e) => widget.controller.toggle(e.userId),
                         ),
                       ),
                       Padding(

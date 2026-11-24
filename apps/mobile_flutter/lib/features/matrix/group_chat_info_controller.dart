@@ -199,6 +199,19 @@ abstract interface class GroupChatInfoGateway {
 }
 
 /// A projection of the active room's SDK state, with no network or global cache.
+const groupMuteDurations = {
+  600: '10分钟',
+  1800: '30分钟',
+  3600: '60分钟',
+  86400: '1天',
+  604800: '7天',
+  2592000: '30天',
+};
+
+abstract interface class GroupMemberMuteGateway {
+  Future<void> muteMember(String userId, int seconds);
+}
+
 abstract interface class GroupChatInfoLocalGateway {
   GroupChatInfoSnapshot readLocalSnapshot();
   Stream<void> get announcementChanges;
@@ -585,6 +598,19 @@ final class GroupChatInfoController extends ChangeNotifier {
           _ => snapshot,
         },
       );
+
+  Future<void> muteMember(String userId, int seconds) => _save(() async {
+        _requireManager();
+        final snapshot = state.snapshot!;
+        if (!groupMuteDurations.containsKey(seconds) ||
+            userId == snapshot.ownerId ||
+            userId == snapshot.currentUserId ||
+            (!snapshot.isOwner && snapshot.adminIds.contains(userId)) ||
+            !snapshot.members.any((member) => member.matrixUserId == userId)) {
+          throw StateError('请选择可禁言的群成员');
+        }
+        await (gateway as GroupMemberMuteGateway).muteMember(userId, seconds);
+      }, (snapshot) => snapshot);
 
   Future<void> removeMembers(List<String> ids) async {
     try {

@@ -33,6 +33,7 @@ final class LoginPage extends StatefulWidget {
     this.onAuthenticated,
     this.destination,
     this.onRegister,
+    this.onPhoneRegistrationRequired,
     this.onUserAgreement,
     this.onPrivacyPolicy,
     this.now,
@@ -61,6 +62,7 @@ final class LoginPage extends StatefulWidget {
   final Future<void> Function()? onAuthenticated;
   final WidgetBuilder? destination;
   final VoidCallback? onRegister;
+  final ValueChanged<String>? onPhoneRegistrationRequired;
   final VoidCallback? onUserAgreement;
   final VoidCallback? onPrivacyPolicy;
   final DateTime Function()? now;
@@ -75,7 +77,8 @@ final class _LoginPageState extends State<LoginPage>
   final _password = TextEditingController();
   final _phone = TextEditingController();
   final _code = TextEditingController();
-  final _invitation = TextEditingController();
+  String? _lastRequestedPhone;
+  bool _smsRequestFailed = false;
   bool _phoneMode = false;
   late final PhoneLoginController _phoneController = PhoneLoginController(
     gateway: widget.api,
@@ -176,6 +179,8 @@ final class _LoginPageState extends State<LoginPage>
     final accepted = await _phoneController.requestOtp(requestedPhone);
     if (!mounted) return;
     setState(() {
+      _lastRequestedPhone = requestedPhone;
+      _smsRequestFailed = !accepted;
       if (accepted) {
         _code.clear();
         if (_normalizedPhone == requestedPhone) {
@@ -220,6 +225,19 @@ final class _LoginPageState extends State<LoginPage>
     String phone,
   ) {
     _invitationTicket = proof.ticket;
+    if (proof.issue == PhoneInvitationIssue.required ||
+        proof.issue == PhoneInvitationIssue.invalid ||
+        proof.issue == PhoneInvitationIssue.expired) {
+      _invitationTicket = null;
+      _requiresFreshPhoneCode = true;
+      _error = '注册需要邀请码，请前往注册页完成手机号注册';
+      if (widget.onPhoneRegistrationRequired != null) {
+        widget.onPhoneRegistrationRequired!(phone);
+      } else {
+        widget.onRegister?.call();
+      }
+      return;
+    }
     _invitationPhone = phone;
     _requiresFreshPhoneCode = false;
     _error = _invitationMessage(proof.issue);
@@ -234,7 +252,6 @@ final class _LoginPageState extends State<LoginPage>
     _password.dispose();
     _phone.dispose();
     _code.dispose();
-    _invitation.dispose();
     _phoneController.removeListener(_phoneChanged);
     _phoneController.dispose();
     super.dispose();
@@ -269,10 +286,6 @@ final class _LoginPageState extends State<LoginPage>
         _requiresFreshPhoneCode = true;
         _error = '手机号已更改，请重新获取验证码';
       });
-      return;
-    }
-    if (continuing && _invitation.text.trim().isEmpty) {
-      setState(() => _error = '验证码已通过，请输入邀请码后完成注册');
       return;
     }
     if (username.isEmpty || (!continuing && password.isEmpty)) {
@@ -315,7 +328,7 @@ final class _LoginPageState extends State<LoginPage>
             await widget.onPhoneInvitationContinue!(
               username,
               continuationTicket,
-              _invitation.text.trim(),
+              '',
               termsAccepted: _agreementAccepted,
               shouldContinue: _loginIsCurrent,
             );
@@ -323,7 +336,7 @@ final class _LoginPageState extends State<LoginPage>
             await widget.api.completePhoneLoginInvitation(
               invitationTicket: continuationTicket,
               phone: username,
-              invitationCode: _invitation.text.trim(),
+              invitationCode: '',
               termsAccepted: _agreementAccepted,
               deviceKey: _phoneController.deviceKey,
               deviceName: _phoneController.deviceName,
@@ -335,7 +348,7 @@ final class _LoginPageState extends State<LoginPage>
           await widget.onPhoneLogin!(
             username,
             password,
-            invitationCode: _invitation.text.trim(),
+            invitationCode: '',
             termsAccepted: _agreementAccepted,
             shouldContinue: _loginIsCurrent,
           );
@@ -344,7 +357,7 @@ final class _LoginPageState extends State<LoginPage>
           success = await _phoneController.submit(
             username,
             password,
-            invitationCode: _invitation.text.trim(),
+            invitationCode: '',
             termsAccepted: _agreementAccepted,
             shouldContinue: _loginIsCurrent,
           );
@@ -669,18 +682,14 @@ final class _LoginPageState extends State<LoginPage>
                     buttonKey: const Key('auth-login-send-code'),
                     label: _phoneController.state.resendAfterSeconds > 0
                         ? '${_phoneController.state.resendAfterSeconds}s'
-                        : '获取验证码',
+                        : _lastRequestedPhone == null ||
+                                _lastRequestedPhone != _normalizedPhone
+                            ? '获取验证码'
+                            : _smsRequestFailed ? '重试' : '重新发送',
                     onPressed: _canRequestPhoneCode ? _requestPhoneCode : null,
                   ),
                 ),
                 const SizedBox(height: WeChatSpacing.md),
-                AuthTextField(
-                  key: const Key('auth-login-invitation'),
-                  label: '邀请码（仅新用户必填）',
-                  placeholder: '已有账号无需填写',
-                  controller: _invitation,
-                  enabled: !_loading,
-                ),
                 const SizedBox(height: WeChatSpacing.sm),
                 const Text(
                   '新手机号验证后自动注册，用户名和畅聊号由系统生成',
@@ -786,24 +795,15 @@ final class _LoginPageState extends State<LoginPage>
               SizedBox(
                 width: double.infinity,
                 child: ModernActionButton(
-                  icon: visibleError == null
+                  icon: _phoneMode || visibleError == null
                       ? ChangliaoIcons.confirm
                       : ChangliaoIcons.retry,
-                  label: _invitationTicket != null && _phoneMode
-                      ? '完成注册'
-                      : _requiresFreshPhoneCode && _phoneMode
-                          ? '重新获取验证码'
-                          : visibleError == null
-                              ? '登录'
-                              : '重试',
+                  label: _phoneMode || visibleError == null ? '登录' : '重试',
                   loading: _loading,
-                  onPressed: _loading || _loginRetrySeconds > 0
+                  onPressed: _loading || _loginRetrySeconds > 0 ||
+                          (_phoneMode && _requiresFreshPhoneCode)
                       ? null
-                      : _requiresFreshPhoneCode && _phoneMode
-                          ? _canRequestPhoneCode
-                              ? _requestPhoneCode
-                              : null
-                          : _submit,
+                      : _submit,
                 ),
               ),
               if (widget.onRegister != null) ...[

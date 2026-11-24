@@ -40,6 +40,7 @@ final class AuthenticationFlow extends StatefulWidget {
 final class _AuthenticationFlowState extends State<AuthenticationFlow> {
   late final RegistrationController registration =
       RegistrationController(gateway: widget.api);
+  String? initialPhone;
   _AuthPage page = _AuthPage.login;
   @override
   void dispose() {
@@ -59,9 +60,17 @@ final class _AuthenticationFlowState extends State<AuthenticationFlow> {
             onConfirmNewDeviceRecovery: widget.onConfirmNewDeviceRecovery,
             onCancelNewDeviceRecovery: widget.onCancelNewDeviceRecovery,
             onAuthenticated: widget.onAuthenticated,
-            onRegister: () => setState(() => page = _AuthPage.register)),
+            onPhoneRegistrationRequired: (phone) => setState(() {
+              initialPhone = phone;
+              page = _AuthPage.register;
+            }),
+            onRegister: () => setState(() {
+              initialPhone = null;
+              page = _AuthPage.register;
+            })),
         _AuthPage.register => RegistrationPage(
             controller: registration,
+            initialPhone: initialPhone,
             onVerification: (_) => setState(() => page = _AuthPage.verify),
             onBack: () => setState(() => page = _AuthPage.login)),
         _AuthPage.verify => VerificationPage(

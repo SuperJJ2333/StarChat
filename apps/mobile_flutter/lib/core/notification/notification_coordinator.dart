@@ -274,7 +274,7 @@ final class NotificationCoordinator {
           title: decision.previewTitle,
           body: decision.previewBody);
       if (nativeResult != null) {
-        if (decision.showSystemNotification && event.avatarUrl != null) {
+        if (decision.showSystemNotification && event.hasAvatar) {
           final epoch = _epoch;
           unawaited(loadNotificationAvatar(event).then((bytes) async {
             if (bytes == null ||
@@ -394,6 +394,7 @@ final class NotificationCoordinator {
             avatarUrl: event.avatarUrl,
             avatarHeaders: event.avatarHeaders,
             avatarSeed: event.avatarSeed,
+            groupAvatarMembers: event.groupAvatarMembers,
             timestamp: event.timestamp,
           ),
         );

@@ -93,6 +93,7 @@ final class ProfileSnapshot {
               'moments_permission': contact.momentsPermission,
               'tags': contact.tags,
               'starred': contact.starred,
+              'support_chat_pinned': contact.supportChatPinned,
               if (contact.lastSeenKnown)
                 'last_seen_at': contact.lastSeenAt?.toIso8601String(),
             },
@@ -974,6 +975,7 @@ bool _contactsEqual(List<ContactSummary> a, List<ContactSummary> b) {
         a[i].nudgeSuffix != b[i].nudgeSuffix ||
         a[i].momentsPermission != b[i].momentsPermission ||
         a[i].starred != b[i].starred ||
+        a[i].supportChatPinned != b[i].supportChatPinned ||
         // 在线状态变化必须视为差异：否则静默刷新永远不落地，
         // 好友资料页停留在“暂无在线记录”。
         a[i].lastSeenAt != b[i].lastSeenAt ||

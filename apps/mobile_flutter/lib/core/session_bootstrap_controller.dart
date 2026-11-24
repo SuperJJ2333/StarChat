@@ -62,6 +62,7 @@ final class SessionBootstrapController extends ChangeNotifier {
   bool canShowCachedMessages = false;
   int _generation = 0;
   Future<void>? _bootstrapFlight;
+  Completer<void>? _logoutFlight;
   StreamSubscription<BusinessSessionInvalidation>? _sessionSubscription;
   Timer? _sessionMonitorTimer;
   bool _sessionCheckInProgress = false;
@@ -114,7 +115,7 @@ final class SessionBootstrapController extends ChangeNotifier {
   }
 
   Future<void> _sessionInvalidated(String code) async {
-    if (_disposed) return;
+    if (_disposed || _logoutFlight != null) return;
     ++_generation;
     _matrixRestorePending = false;
     _bootstrapFlight = null;
@@ -170,6 +171,8 @@ final class SessionBootstrapController extends ChangeNotifier {
       _startBootstrap(confirmedNewDeviceRecovery: true);
 
   Future<void> _startBootstrap({required bool confirmedNewDeviceRecovery}) {
+    final logout = _logoutFlight;
+    if (logout != null) return logout.future;
     final existing = _bootstrapFlight;
     if (existing != null) return existing;
     final flight = _bootstrap(++_generation,
@@ -437,7 +440,15 @@ final class SessionBootstrapController extends ChangeNotifier {
     }
   }
 
-  Future<void> logout() async {
+  Future<void> logout() {
+    final pending = _logoutFlight;
+    if (pending != null) return pending.future;
+    final flight = _logoutFlight = Completer<void>();
+    flight.complete(_logout().whenComplete(() => _logoutFlight = null));
+    return flight.future;
+  }
+
+  Future<void> _logout() async {
     clearMediaMemoryCaches();
     // 拉黑名单是账号级关系，登出即清空本地投影，避免影响下一个账号。
     blockedContacts.clear();
@@ -445,18 +456,12 @@ final class SessionBootstrapController extends ChangeNotifier {
     _matrixRestorePending = false;
     _bootstrapFlight = null;
     canShowCachedMessages = false;
-    _set(const SessionBootstrapState(SessionBootstrapStatus.unauthenticated));
+    _set(const SessionBootstrapState(SessionBootstrapStatus.loading));
     await _clearAccountMomentsCache();
     await _clearLocalBusinessSession();
     final suspended = await _bestEffortMatrixSuspend();
-    if (!suspended) {
-      _set(
-        const SessionBootstrapState(
-          SessionBootstrapStatus.unauthenticated,
-          message: _suspendFailureMessage,
-        ),
-      );
-    }
+    _set(SessionBootstrapState(SessionBootstrapStatus.unauthenticated,
+        message: suspended ? null : _suspendFailureMessage));
   }
 
   Future<void> _clearAccountMomentsCache() async {

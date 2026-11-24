@@ -8,6 +8,7 @@ enum AppConnectionStatus {
   offline,
   connected,
   serviceUnavailable,
+  loadingAccount,
 }
 
 /// Product-level connectivity state. It intentionally knows nothing about
@@ -30,12 +31,39 @@ final class AppConnectionStatusHub {
     _retryFlight = null;
     _owner = owner;
     _retry = onRetry;
+    var initialSync = true;
+    Timer? initialErrorTimer;
     void update() {
-      if (identical(_owner, owner)) _status.value = map(source.value);
+      if (!identical(_owner, owner)) return;
+      final next = map(source.value);
+      if (next == AppConnectionStatus.connected ||
+          next == AppConnectionStatus.offline) {
+        initialSync = false;
+      }
+      if (next == AppConnectionStatus.serviceUnavailable && initialSync) {
+        // Switching accounts may interrupt the first sync. Only surface a
+        // failure if the watchdog still reports that error after settling.
+        initialErrorTimer ??= Timer(const Duration(seconds: 2), () {
+          initialSync = false;
+          update();
+        });
+        _status.value = AppConnectionStatus.loadingAccount;
+        return;
+      }
+      initialErrorTimer?.cancel();
+      initialErrorTimer = null;
+      _status.value = initialSync &&
+              next == AppConnectionStatus.connecting &&
+              _status.value == AppConnectionStatus.loadingAccount
+          ? AppConnectionStatus.loadingAccount
+          : next;
     }
 
     source.addListener(update);
-    _removeListener = () => source.removeListener(update);
+    _removeListener = () {
+      initialErrorTimer?.cancel();
+      source.removeListener(update);
+    };
     update();
   }
 
