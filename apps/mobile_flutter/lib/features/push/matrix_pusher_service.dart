@@ -164,6 +164,7 @@ final class MatrixPusherService {
   bool get isRemoteVerified =>
       !_disposed &&
       !_unregistering &&
+      _scopeAllowsRegistration &&
       _binding?.owner == _owner &&
       _remoteKnown &&
       _lastRemoteVerifiedAt != null &&
@@ -171,11 +172,19 @@ final class MatrixPusherService {
   DateTime? get lastFailureAt => _lastFailureAt;
   String get lastFailureKind => _lastFailureKind;
 
+  bool get _scopeAllowsRegistration {
+    final provider = tokenProvider;
+    return provider is! PassivePushTokenLookup || provider.registrationAllowed;
+  }
+
+  bool _registrationIsCurrent(int generation) =>
+      generation == _generation && _scopeAllowsRegistration;
+
   /// 登录后调用：网关未配置或 token 不可得 → 不注册（安全降级）。
   /// token 与已注册值一致 → 幂等跳过；变化 → 重注册。
   /// 失败后有限指数退避自动重试；并发守卫防重复注册。
   Future<bool> ensureRegistered() async {
-    if (_unregistering || _disposed) return false;
+    if (_unregistering || _disposed || !_scopeAllowsRegistration) return false;
     if (_serverRetryUntil != null && now().isBefore(_serverRetryUntil!)) {
       return false;
     }
@@ -202,8 +211,10 @@ final class MatrixPusherService {
     do {
       _dirty = false;
       result = await _doRegister(generation);
-    } while (
-        _dirty && generation == _generation && !_disposed && !_unregistering);
+    } while (_dirty &&
+        _registrationIsCurrent(generation) &&
+        !_disposed &&
+        !_unregistering);
     return result;
   }
 
@@ -217,7 +228,7 @@ final class MatrixPusherService {
   }
 
   Future<bool> _doRegister(int generation) async {
-    if (generation != _generation) return false;
+    if (!_registrationIsCurrent(generation)) return false;
     // A dirty convergence pass can follow an in-flight 429. All entry points,
     // including preference/token changes, must honor the server deadline.
     if (_serverRetryUntil != null && now().isBefore(_serverRetryUntil!)) {
@@ -230,14 +241,14 @@ final class MatrixPusherService {
       return false;
     }
     final token = await tokenProvider.token();
-    if (generation != _generation) return false;
+    if (!_registrationIsCurrent(generation)) return false;
     if (token == null || token.isEmpty) {
       _lastFailureKind = 'no-token';
       _lastFailureAt = now();
       _remoteKnown = false;
       diagnostics.record(
           NotificationDiagStage.push, 'no device token; pusher off');
-      if (generation == _generation) _scheduleRetry();
+      if (_registrationIsCurrent(generation)) _scheduleRetry();
       return false;
     }
     try {
@@ -247,7 +258,7 @@ final class MatrixPusherService {
           ? Map<String, Object>.unmodifiable(
               await iosPolicy!().timeout(const Duration(seconds: 10)))
           : null;
-      if (generation != _generation) return false;
+      if (!_registrationIsCurrent(generation)) return false;
       final policyReady = policy == null ||
           (policy['timezone'] is String &&
               (policy['timezone'] as String).isNotEmpty);
@@ -259,7 +270,9 @@ final class MatrixPusherService {
       if (binding.owner > _owner) return false;
       binding.owner = _owner;
       return await binding.write(() async {
-        if (generation != _generation || binding.owner != _owner) return false;
+        if (!_registrationIsCurrent(generation) || binding.owner != _owner) {
+          return false;
+        }
         final desired = Pusher(
           appId: appId,
           pushkey: token,
@@ -289,7 +302,7 @@ final class MatrixPusherService {
         if (identity == _registeredIdentity) {
           if (!_forceRemoteCheck && isRemoteVerified) return true;
           final matches = await _readMatches(desired);
-          if (generation != _generation || binding.owner != _owner) {
+          if (!_registrationIsCurrent(generation) || binding.owner != _owner) {
             return false;
           }
           if (matches) {
@@ -298,7 +311,7 @@ final class MatrixPusherService {
         }
         _remoteKnown = false;
         await gateway.create(desired);
-        if (generation != _generation) {
+        if (!_registrationIsCurrent(generation)) {
           // 注册完成时会话已注销/切换：服务端已存在该 pusher → 立即补偿
           // 删除，不把旧账号推送绑定留下来。
           try {
@@ -311,7 +324,9 @@ final class MatrixPusherService {
         _registeredIdentity = identity;
         _lastSuccessAt = now();
         final matches = await _readMatches(desired);
-        if (generation != _generation || binding.owner != _owner) return false;
+        if (!_registrationIsCurrent(generation) || binding.owner != _owner) {
+          return false;
+        }
         if (!matches) throw StateError('pusher readback mismatch');
         final verified = _verified(policyReady: policyReady);
         diagnostics.record(NotificationDiagStage.push,
@@ -319,7 +334,7 @@ final class MatrixPusherService {
         return verified;
       });
     } catch (error) {
-      if (generation != _generation ||
+      if (!_registrationIsCurrent(generation) ||
           (_binding != null && _binding!.owner > _owner)) {
         return false;
       }
@@ -420,7 +435,7 @@ final class MatrixPusherService {
 
   /// Token 轮换监听：FCM 刷新 token 后自动重注册。
   Future<void> watchTokenRefresh() async {
-    if (_disposed || _unregistering) return;
+    if (_disposed || _unregistering || !_scopeAllowsRegistration) return;
     _verificationTimer ??= Timer.periodic(verificationInterval, (_) {
       unawaited(recheck());
     });
@@ -450,7 +465,11 @@ final class MatrixPusherService {
       if (inFlight != null) {
         await inFlight.catchError((_) => false);
       }
-      final token = _registeredToken ?? await tokenProvider.token();
+      final provider = tokenProvider;
+      final token = _registeredToken ??
+          await (provider is PassivePushTokenLookup
+              ? provider.existingToken()
+              : provider.token());
       if (token == null || token.isEmpty) {
         _registeredToken = null;
         return;

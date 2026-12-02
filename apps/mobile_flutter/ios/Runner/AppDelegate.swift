@@ -13,11 +13,31 @@ enum IOSMessageNavigationGate {
   }
 }
 
+// Milestones only. A background launch may never render a frame.
+enum CFLaunch: String {
+  case bridges = "CF-01", push = "CF-02", engine = "CF-03", plugins = "CF-04"
+  case channels = "CF-05", waiting = "CF-06", scene = "CF-07"
+  case rendered = "CF-08", failed = "CF-E01"
+
+  func mark() {
+    let defaults = UserDefaults.standard
+    if self == .bridges {
+      let previous = CFLaunch(rawValue: defaults.string(forKey: "cfLaunch") ?? "")
+      defaults.set(previous?.rawValue ?? "—", forKey: "cfPrevious")
+    }
+    defaults.set(rawValue, forKey: "cfLaunch")
+    NSLog("ChatFlow launch %@", rawValue)
+  }
+}
+
 @main
 @objc class AppDelegate: FlutterAppDelegate {
+  private let launchStart: Void = CFLaunch.bridges.mark()
+  private var engineFailed = false
   let iosCalls = IOSCallsBridge()
   private let secureSession = IOSSecureSessionBridge()
   private let backgroundMedia = IOSBackgroundMediaDownload()
+  let distributionOpenLink = IOSDistributionOpenLink()
   private var sharedEngine: FlutterEngine?
   private var apnsChannel: FlutterMethodChannel?
   private var apnsToken: String?
@@ -28,6 +48,7 @@ enum IOSMessageNavigationGate {
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    CFLaunch.push.mark()
     iosCalls.registerPushKit()
     _ = startSharedEngine()
     UNUserNotificationCenter.current().delegate = self
@@ -43,17 +64,28 @@ enum IOSMessageNavigationGate {
     }
   }
 
-  func startSharedEngine() -> FlutterEngine {
+  func startSharedEngine() -> FlutterEngine? {
+    if engineFailed { return nil }
     if let engine = sharedEngine { return engine }
+    CFLaunch.engine.mark()
     let engine = FlutterEngine(name: "chatflow.shared", project: nil, allowHeadlessExecution: true)
+    guard engine.run() else {
+      engineFailed = true
+      CFLaunch.failed.mark()
+      return nil
+    }
     sharedEngine = engine
-    engine.run()
+    CFLaunch.plugins.mark()
     GeneratedPluginRegistrant.register(with: engine)
+    engine.registrar(forPlugin: "ChatFlowDistributionOpen")?.addSceneDelegate(distributionOpenLink)
+    CFLaunch.channels.mark()
     configureChannels(messenger: engine.binaryMessenger)
+    CFLaunch.waiting.mark()
     return engine
   }
 
   private func configureChannels(messenger: FlutterBinaryMessenger) {
+    distributionOpenLink.attach(messenger: messenger)
     IOSMediaStoragePolicy.attach(messenger: messenger)
     backgroundMedia.attach(messenger: messenger)
     iosCalls.attach(messenger: messenger)

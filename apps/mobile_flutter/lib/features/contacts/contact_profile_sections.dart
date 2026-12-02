@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/cupertino.dart';
 
 import '../../ui/components/user_avatar.dart';
+import '../../ui/components/wechat_scaffold.dart';
 import '../../ui/foundation/changliao_icons.dart';
 import '../../ui/foundation/wechat_tokens.dart';
 import '../../ui/components/wechat_official_name.dart';
@@ -10,6 +11,30 @@ import '../../core/support_identity_repository.dart';
 import 'contact_models.dart';
 import 'user_identity.dart';
 import '../matrix/profile_repository.dart';
+
+/// Identity already available on this device while the session is being
+/// verified. Remote avatars, presence refreshes and actions need a live session.
+final class CachedContactProfilePage extends StatelessWidget {
+  const CachedContactProfilePage({super.key, required this.contact});
+
+  final ContactDetails contact;
+
+  @override
+  Widget build(BuildContext context) => WeChatPageScaffold(
+        title: '好友资料',
+        child: ListView(children: [
+          ProfileIdentityCard(
+            userId: contact.userId,
+            username: contact.username,
+            matrixUserId: contact.matrixUserId,
+            nickname: contact.nickname,
+            remark: contact.remark,
+            lastSeenAt: contact.lastSeenAt,
+            lastSeenKnown: contact.lastSeenKnown,
+          ),
+        ]),
+      );
+}
 
 final class FriendIdentityCard extends StatelessWidget {
   const FriendIdentityCard(

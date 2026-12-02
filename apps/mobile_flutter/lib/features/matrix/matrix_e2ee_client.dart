@@ -26,6 +26,7 @@ import '../../core/notification/badge_service.dart';
 import '../../core/notification/notification_coordinator.dart';
 import 'group_invitation_auto_join.dart';
 import 'direct_invitation_auto_join.dart';
+import 'direct_chat_account_data.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'emoji_preview_cache.dart';
@@ -1214,11 +1215,14 @@ final class MatrixConversationCapability {
         }
       });
   Future<Set<String>> autoJoinDirectInvites(
-          Set<String> friendMatrixIds, Set<String> inFlight) =>
+          Set<String> friendMatrixIds, Set<String> inFlight,
+          {bool Function(String peer)? isCurrentFriend}) =>
       _owner._withClient((client) => autoJoinFriendDirectInvites(
           client: client,
           friendMatrixIds: friendMatrixIds,
-          inFlight: inFlight));
+          inFlight: inFlight,
+          isCurrentFriend: isCurrentFriend,
+          ownerCurrent: _owner._directChatOwnerFor(client)));
 
   /// m.direct 目录收敛：同一 peer 的多个已加入房间重写为单条目（绝不
   /// leave/forget）。canonical 查询由调用方注入（业务 API 权威目录），
@@ -1547,6 +1551,7 @@ final class MatrixRoomInfoSnapshot {
     required this.topic,
     required this.isDirect,
     required this.directPeerId,
+    this.directIdentityConflict = false,
     required this.currentUserId,
     required this.announcementVersion,
     this.homeserver,
@@ -1561,6 +1566,7 @@ final class MatrixRoomInfoSnapshot {
     required this.topic,
     required this.isDirect,
     required this.directPeerId,
+    this.directIdentityConflict = false,
     required this.currentUserId,
     required this.announcementVersion,
     this.homeserver,
@@ -1574,6 +1580,7 @@ final class MatrixRoomInfoSnapshot {
   final String topic;
   final bool isDirect;
   final String? directPeerId;
+  final bool directIdentityConflict;
   final String? currentUserId;
   final int announcementVersion;
   final Uri? homeserver;
@@ -2149,24 +2156,10 @@ final class MatrixRoomLease
                   isJoined: false),
           ]);
     }
-    final value = _snapshotRoomInfo(room,
+    return _snapshotRoomInfo(room,
+        directIdentity: owner._directIdentityForRoom(room),
         members: owner._memberProjectionCache
             .roomMembersFor(room, preferenceForRoom(room)));
-    final peer =
-        owner._duplicateRooms?.peerIdForRoom(value.currentUserId ?? '', roomId);
-    if (peer == null) return value;
-    return MatrixRoomInfoSnapshot._trusted(
-        id: value.id,
-        name: value.name,
-        topic: value.topic,
-        isDirect: true,
-        directPeerId: peer,
-        currentUserId: value.currentUserId,
-        announcementVersion: value.announcementVersion,
-        homeserver: value.homeserver,
-        canMentionAll: value.canMentionAll,
-        preference: value.preference,
-        members: value.members);
   }
 
   bool get _mentionsActive =>
@@ -3478,8 +3471,11 @@ final class MatrixRoomLease
   }
 }
 
+typedef _DirectRoomIdentity = ({String? peer, bool conflict});
+
 MatrixRoomInfoSnapshot _snapshotRoomInfo(Room room,
-    {List<MatrixRoomMemberSnapshot>? members}) {
+    {_DirectRoomIdentity? directIdentity,
+    List<MatrixRoomMemberSnapshot>? members}) {
   MatrixRoomMemberSnapshot member(User user) => MatrixRoomMemberSnapshot(
         id: user.id,
         displayName: user.calcDisplayname(),
@@ -3493,8 +3489,12 @@ MatrixRoomInfoSnapshot _snapshotRoomInfo(Room room,
     id: room.id,
     name: room.name.trim(),
     topic: room.topic,
-    isDirect: room.isDirectChat,
-    directPeerId: room.directChatMatrixID,
+    isDirect: directIdentity?.conflict == true ||
+        directIdentity?.peer != null ||
+        room.isDirectChat,
+    directPeerId:
+        directIdentity == null ? room.directChatMatrixID : directIdentity.peer,
+    directIdentityConflict: directIdentity?.conflict ?? false,
     currentUserId: room.client.userID,
     homeserver: room.client.homeserver,
     canMentionAll: GroupRoomAuthority(room).canManage,
@@ -8531,6 +8531,44 @@ final class MatrixSdkE2eeClient
   Object get sendPreparationIdentity =>
       (_client, userId, deviceId, _outgoingWork, _accessRevoked);
 
+  // A newly joined recipient can see the room before their own direct-chat
+  // directory syncs. The room marker identifies the peer for the normal
+  // business and membership checks. It grants no permission by itself.
+  _DirectRoomIdentity _directIdentityForRoom(Room room) {
+    final account = room.client.userID;
+    final registry = _duplicateRooms;
+    final sdkPeer = room.directChatMatrixID;
+    if (account == null || registry == null) {
+      return (peer: sdkPeer, conflict: false);
+    }
+    final kind = room.getState(conversationKindStateType)?.content;
+    final marked = kind?['kind'] == 'direct';
+    if (!marked &&
+        sdkPeer == null &&
+        registry.peerIdForRoom(account, room.id) == null) {
+      return (peer: null, conflict: false);
+    }
+    final peer = admitConversationIdentity(room, account, registry);
+    if (!isDirectPeerIdentity(peer, account)) {
+      return (peer: null, conflict: true);
+    }
+    final declared = kind?['participants'];
+    if (marked &&
+        declared is List &&
+        registry.verifiedPeerIdForRoom(account, room.id) == null &&
+        (declared.length != 2 ||
+            !declared.contains(account) ||
+            !declared.contains(peer))) {
+      return (peer: null, conflict: true);
+    }
+    if (room
+        .getParticipants()
+        .any((user) => user.id != account && user.id != peer)) {
+      return (peer: null, conflict: true);
+    }
+    return (peer: peer, conflict: false);
+  }
+
   Future<String> Function(String accountId, String roomId, String peerId)?
       prepareRoomSend;
 
@@ -8546,8 +8584,11 @@ final class MatrixSdkE2eeClient
         if (!identical(_client, client) || client.userID != account) {
           throw StateError('E2EE_LIFECYCLE_ACCESS_REVOKED');
         }
-        final peer = _duplicateRooms?.peerIdForRoom(account, roomId) ??
-            room.directChatMatrixID;
+        final identity = _directIdentityForRoom(room);
+        if (identity.conflict) {
+          throw StateError('Conflicting direct conversation identity');
+        }
+        final peer = identity.peer;
         final prepare = prepareRoomSend;
         if (peer == null || prepare == null) return roomId;
         final target = await prepare(account, roomId, peer);
@@ -8561,9 +8602,8 @@ final class MatrixSdkE2eeClient
         if (targetRoom == null) {
           throw StateError('Conversation is still synchronizing');
         }
-        final targetPeer = _duplicateRooms?.peerIdForRoom(account, target) ??
-            targetRoom.directChatMatrixID;
-        if (targetPeer != peer) {
+        if (_directIdentityForRoom(targetRoom).peer != peer ||
+            _directIdentityForRoom(room) != identity) {
           throw StateError('Resolved conversation identity mismatch');
         }
         return target;
@@ -8601,11 +8641,39 @@ final class MatrixSdkE2eeClient
     if (account == null || account.isEmpty) return false;
     await _duplicateRooms?.ensureLoaded(account);
     validate();
-    final peer = _duplicateRooms?.peerIdForRoom(account, room.id) ??
-        room.directChatMatrixID;
+    final identity = _directIdentityForRoom(room);
+    if (identity.conflict ||
+        room.membership != Membership.join ||
+        !room.encrypted ||
+        !room.canSendDefaultMessages) {
+      return false;
+    }
+    final peer = identity.peer;
+    int memberCount() =>
+        (room.summary.mJoinedMemberCount ?? 0) +
+        (room.summary.mInvitedMemberCount ?? 0);
+    if (peer != null && memberCount() > 2) return false;
     final allowed = await authorize(account, room.id, peer);
     validate();
-    if (!allowed ||
+    if (!allowed) return false;
+    final needsMembers =
+        peer != null && (memberCount() == 0 || !room.participantListComplete);
+    if (needsMembers) {
+      try {
+        await confirmDirectRoomMembers(room,
+            self: account,
+            peer: peer,
+            allowInvitedPeer: true,
+            validateOwner: validate);
+      } on DirectChatRosterMismatch {
+        return false;
+      }
+      validate();
+      // The relationship can change while the cold roster is in flight.
+      if (!await authorize(account, room.id, peer)) return false;
+      validate();
+    }
+    if (identity != _directIdentityForRoom(room) ||
         room.membership != Membership.join ||
         !room.encrypted ||
         !room.canSendDefaultMessages) {
@@ -8616,7 +8684,12 @@ final class MatrixSdkE2eeClient
           .getParticipants([Membership.join, Membership.invite])
           .map((member) => member.id)
           .toSet();
-      if (!room.participantListComplete ||
+      if ((!needsMembers && !room.participantListComplete) ||
+          memberCount() > 2 ||
+          room
+                  .getState(EventTypes.RoomMember, account)
+                  ?.content['membership'] !=
+              'join' ||
           members.length != 2 ||
           !members.contains(account) ||
           !members.contains(peer)) {
@@ -11955,14 +12028,25 @@ final class MatrixSdkE2eeClient
         }
       });
 
+  bool Function() _directChatOwnerFor(Client client) {
+    final identity = sendPreparationIdentity;
+    return () =>
+        !_accessRevoked &&
+        identical(_client, client) &&
+        sendPreparationIdentity == identity;
+  }
+
   Future<DirectChatRoom> openCanonicalDirectRoom(String id,
           {String? matrixUserId}) =>
-      _withClient((client) => MatrixDirectChatBackend(client)
+      _withClient((client) => MatrixDirectChatBackend(client,
+              ownerCurrent: _directChatOwnerFor(client))
           .openCanonicalRoom(id, matrixUserId: matrixUserId));
 
   /// Recovery after an uncertain create may only reuse an existing room.
-  Future<DirectChatRoom?> findExistingDirectChat(String peer) => _withClient(
-      (client) => MatrixDirectChatBackend(client).findJoinedDirectRoom(peer));
+  Future<DirectChatRoom?> findExistingDirectChat(String peer) =>
+      _withClient((client) => MatrixDirectChatBackend(client,
+              ownerCurrent: _directChatOwnerFor(client))
+          .findJoinedDirectRoom(peer));
 
   /// Local-only recovery lookup. A miss is intentionally inconclusive.
   Future<DirectChatRoom?> findCachedDirectChat(String peer) =>

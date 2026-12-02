@@ -7,6 +7,7 @@ import '../../core/business_api_error.dart';
 import '../../core/session_failure.dart';
 import '../../core/startup_failure_metadata.dart';
 import '../../core/business_auth_contracts.dart';
+import '../../core/performance_trace.dart';
 
 typedef LoginOperation = Future<void> Function(
     String username, String password);
@@ -83,6 +84,7 @@ final class DualDomainLoginService {
     this.retainedHomeserver,
     this.completeMatrixSession,
     this.prepareLocalLogin,
+    this.performanceRecorder,
     DateTime Function()? now,
   }) : now = now ?? DateTime.now;
   final DualDomainBusinessGateway business;
@@ -91,6 +93,7 @@ final class DualDomainLoginService {
   final Uri? retainedHomeserver;
   final Future<void> Function()? completeMatrixSession;
   final Future<void> Function()? prepareLocalLogin;
+  final PerformanceTraceRecorder? performanceRecorder;
   String get _retainedHomeserver =>
       retainedHomeserver?.toString() ??
       (throw StateError('Account homeserver is not configured'));
@@ -103,6 +106,14 @@ final class DualDomainLoginService {
   bool _operationRunning = false;
   DateTime? _retryAt;
   String _stage = 'business_login';
+
+  PerformanceTrace? _homePerformanceTrace;
+
+  PerformanceTrace? takeHomePerformanceTrace() {
+    final trace = _homePerformanceTrace;
+    _homePerformanceTrace = null;
+    return trace;
+  }
 
   Future<void> _run(Future<void> Function() operation) async {
     if (_operationRunning) {
@@ -344,6 +355,21 @@ final class DualDomainLoginService {
           }));
 
   Future<void> _login(Future<void> Function() authenticate) async {
+    takeHomePerformanceTrace()?.finish(result: PerformanceResult.cancelled);
+    final trace =
+        performanceRecorder?.start(PerformanceOperationType.interactiveLogin);
+    try {
+      await _signIn(authenticate, trace);
+      trace?.mark(PerformanceStage.matrixReady);
+      _homePerformanceTrace = trace;
+    } catch (_) {
+      trace?.finish(result: PerformanceResult.failed);
+      rethrow;
+    }
+  }
+
+  Future<void> _signIn(
+      Future<void> Function() authenticate, PerformanceTrace? trace) async {
     _forgetPending();
     _stage = 'account_storage';
     try {
@@ -355,6 +381,7 @@ final class DualDomainLoginService {
     }
     _stage = 'business_login';
     await authenticate();
+    trace?.mark(PerformanceStage.businessAuthenticated);
     try {
       if (matrix is MatrixAccountSelectionGateway) {
         await _loginRetained();

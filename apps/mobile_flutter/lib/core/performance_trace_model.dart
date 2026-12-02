@@ -102,8 +102,10 @@ final class PerformanceTraceObservation extends PerformanceDiagnosticOperation {
 
 enum PerformanceOperationType {
   appStartup,
+  interactiveLogin,
   appResume,
   conversationOpen,
+  roomFirstReadable,
   messageSend,
   matrixSync,
   mediaLoad,
@@ -127,6 +129,10 @@ enum PerformanceOperationType {
 
 enum PerformanceStage {
   userAction,
+  businessAuthenticated,
+  matrixReady,
+  homeUsable,
+  firstReadableFrame,
   associationPreparationStarted,
   associationPreparationDone,
   outboxPreparationStarted,
@@ -219,6 +225,7 @@ enum PerformanceStage {
 // These additional navigation probes have no server-schema rollout. Keep
 // both final and checkpoint uploads compatible with the existing contract.
 const _localRoomEntryStages = {
+  PerformanceStage.firstReadableFrame,
   PerformanceStage.associationPreparationStarted,
   PerformanceStage.associationPreparationDone,
   PerformanceStage.outboxPreparationStarted,
@@ -660,6 +667,13 @@ final class PerformanceRecord extends PerformanceDiagnosticOperation {
     }
 
     switch (operation) {
+      case PerformanceOperationType.interactiveLogin:
+        addFromStart('business_authenticated_ms',
+            PerformanceStage.businessAuthenticated);
+        addFromStart('matrix_ready_ms', PerformanceStage.matrixReady);
+        addFromStart('home_usable_ms', PerformanceStage.homeUsable);
+      case PerformanceOperationType.roomFirstReadable:
+        addFromStart('first_readable_ms', PerformanceStage.firstReadableFrame);
       case PerformanceOperationType.appResume:
         // onForeground starts the trace, so these offsets are measured from
         // that real lifecycle boundary without adding a synthetic mark.

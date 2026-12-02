@@ -5,6 +5,7 @@ import 'logical_conversation_timeline.dart';
 import 'room_navigation_coordinator.dart';
 import '../settings/voice_auto_play_preferences.dart';
 import 'coordinated_direct_chat.dart';
+import 'conversation_focus_scope.dart';
 import 'timeline_scroll_anchor.dart';
 import 'bounded_history_search.dart';
 import 'room_route_frame_probe.dart';
@@ -53,6 +54,7 @@ import '../../core/performance_trace.dart';
 import '../../core/chat_payment_intent.dart';
 import 'chat_payment_flow.dart';
 import '../contacts/contact_models.dart';
+import '../contacts/contact_profile_sections.dart';
 import '../contacts/add_friend_profile_page.dart';
 import '../contacts/contacts_page.dart';
 import '../profile/profile_controller.dart';
@@ -1089,11 +1091,11 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
   PersistentOutboxManager? _readyOutbox;
   bool get _queueReady => widget.pendingOutbox == null || _readyOutbox != null;
   bool get _textQueueReady =>
-      _textOwnerActive() &&
+      _roomOwnerActive() &&
       _outbox != null &&
       !_outbox!.isDisposed &&
       _outbox!.accountId == roomInfo.currentUserId;
-  bool Function() _textOwnerActive = () => false;
+  bool Function() _roomOwnerActive = () => false;
   bool _persistingText = false;
   (String, String)? _retryTextWrite;
   final _earlyTextRows = <String, OutboxMessage>{};
@@ -1180,10 +1182,10 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
 
   Future<void> _refreshEarlyTextRows() async {
     final manager = _outbox;
-    if (manager == null || !_textOwnerActive()) return;
+    if (manager == null || !_roomOwnerActive()) return;
     for (final tx in _earlyTextRows.keys.toList()) {
       final row = await manager.byTxid(tx);
-      if (!_textOwnerActive() || !identical(_outbox, manager)) return;
+      if (!_roomOwnerActive() || !identical(_outbox, manager)) return;
       final previous = _earlyTextRows[tx];
       if (previous != null) {
         _earlyTextRows[tx] = previous.status == OutboxStatus.sent ||
@@ -1203,7 +1205,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     final account = roomInfo.currentUserId;
     final api = widget.api;
     final epoch = api.sessionEpoch;
-    _textOwnerActive = () =>
+    _roomOwnerActive = () =>
         mounted &&
         !_disposing &&
         identical(widget.roomLease, lease) &&
@@ -1214,7 +1216,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
         identical(widget.api, api) &&
         api.sessionEpoch == epoch;
     void attach(PersistentOutboxManager? manager) {
-      if (!_textOwnerActive() ||
+      if (!_roomOwnerActive() ||
           manager == null ||
           manager.isDisposed ||
           manager.accountId != account) {
@@ -1234,13 +1236,13 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
       attach(_outbox);
     } else {
       unawaited(pending.then((manager) {
-        if (manager == null && _textOwnerActive()) {
+        if (manager == null && _roomOwnerActive()) {
           _showMediaMessage('本机发送队列无法读取，请重新进入会话重试');
           return;
         }
         if (identical(manager, PersistentOutboxManager.shared)) attach(manager);
       }).catchError((Object _) {
-        if (_textOwnerActive()) _showMediaMessage('本机发送队列无法读取，请稍后重试');
+        if (_roomOwnerActive()) _showMediaMessage('本机发送队列无法读取，请稍后重试');
       }));
     }
   }
@@ -1302,6 +1304,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
   }
 
   Future<bool> _prepareNewDirectOperation() async {
+    if (roomInfo.directIdentityConflict) return false;
     if (isGroup || widget.resolveDirectSendTarget == null) return true;
     try {
       final target = await traceChatOperation(
@@ -1320,11 +1323,12 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
   /// 接收方：单聊取对端 Matrix 用户 ID（房间信息 → 身份缓存 → 入口联系人），
   /// 群聊取房间 ID。入口联系人兜底保证 pending conversation 绑定过的行一定
   /// 能被本房间认领。
-  String get _outboxReceiverId =>
-      roomInfo.directPeerId ??
-      peer?.matrixUserId ??
-      widget.initialContact?.matrixUserId ??
-      roomInfo.id;
+  String get _outboxReceiverId => roomInfo.directIdentityConflict
+      ? roomInfo.id
+      : roomInfo.directPeerId ??
+          peer?.matrixUserId ??
+          widget.initialContact?.matrixUserId ??
+          roomInfo.id;
   late SupportIdentityRepository _supportIdentities;
 
   /// E2：金融卡片缓存提升到会话级（进程共享、会话失效才重建），
@@ -1361,6 +1365,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    roomInfo = widget.roomLease.roomInfo;
     widget.dispatchReady?.addListener(_dispatchReadinessChanged);
     MediaOutboxRecoveryService.current.addListener(_bindMediaTimeline);
     MaintenanceActivity.instance.install();
@@ -1405,7 +1410,6 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     _handleCallAudioActivity();
     widget.roomLease.bindOwnerDrain(_drainMatrixOperations);
     widget.navigationRequests?.addListener(_onNavigationRequest);
-    roomInfo = widget.roomLease.roomInfo;
     _supportIdentities = widget.api.supportIdentities;
     peer = widget.initialContact;
     joinedMemberCount = _joinedMembers.length;
@@ -1429,6 +1433,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
         _identityCache = cache;
         cache.addListener(_identityChanged);
         _identityChanged();
+        _startLiveRoomWork();
       }).catchError((Object _) {}));
     }
     input.addListener(_handleComposerChanged);
@@ -1446,6 +1451,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
       setState(() => _flashViewed = store);
     }));
     _bindLocalTextOutbox();
+    _startLiveRoomWork();
     unawaited(_trackMatrixOperation(_load()));
   }
 
@@ -1687,18 +1693,28 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
   RoomTimelineCapability? _logicalTimeline;
   bool _preparedEntryConsumed = false;
   bool get _canDispatch =>
-      (widget.dispatchReady?.value ?? true) && !widget.roomLease.canceled;
+      (widget.dispatchReady?.value ?? true) &&
+      !widget.roomLease.canceled &&
+      !roomInfo.directIdentityConflict;
 
   bool _liveRoomWorkStarted = false;
+  (ProfileRepository, String?)? _identityLookup;
 
   void _startLiveRoomWork() {
-    if (_liveRoomWorkStarted ||
-        !_canDispatch ||
-        controller == null ||
-        !mounted ||
-        _disposing) {
-      return;
+    if (!_canDispatch || !_roomOwnerActive()) return;
+    final cache = _identityCache;
+    final directId = _directInteractionPeerId;
+    // A newly auto-added friend can be resolved while local history is still
+    // loading. An already loaded peer needs no early business request.
+    if (controller != null ||
+        directId != null && !cache.contactsByMatrixId.containsKey(directId)) {
+      final lookup = (cache, directId);
+      if (_identityLookup != lookup) {
+        _identityLookup = lookup;
+        unawaited(_loadIdentities(cache, directId));
+      }
     }
+    if (_liveRoomWorkStarted || controller == null) return;
     _liveRoomWorkStarted = true;
     final supportPeerId = roomInfo.directPeerId ?? peer?.matrixUserId;
     if (!isGroup && supportPeerId != null) {
@@ -1708,7 +1724,6 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     _syncReadReceiptWhileViewing(immediate: true);
     unawaited(_trackMatrixOperation(_loadEmojiVault()));
     unawaited(_trackMatrixOperation(_loadReminderService()));
-    unawaited(_trackMatrixOperation(_loadIdentities()));
   }
 
   void _dispatchReadinessChanged() {
@@ -2029,12 +2044,24 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _loadIdentities() async {
+  Future<void> _loadIdentities(ProfileRepository cache, String? directId) async {
     try {
-      await _identityCache.preload();
-      final contacts = _identityCache.contacts;
-      final profile = _identityCache.profile;
-      final mapped = _identityCache.contactsByMatrixId;
+      bool current() =>
+          _roomOwnerActive() &&
+          _canDispatch &&
+          identical(cache, _identityCache) &&
+          directId == _directInteractionPeerId;
+      await cache.preload();
+      if (!current()) return;
+      if (directId != null && !cache.contactsByMatrixId.containsKey(directId)) {
+        // The business may have auto-added this friend since the account's
+        // startup preload. Keep the composer closed until the directory agrees.
+        await cache.refreshContactsQuietly(minInterval: Duration.zero);
+        if (!current()) return;
+      }
+      final contacts = cache.contacts;
+      final profile = cache.profile;
+      final mapped = cache.contactsByMatrixId;
       final participantIds = roomInfo.members
           .map((participant) => participant.id)
           .where((id) => id != roomInfo.currentUserId)
@@ -2334,7 +2361,11 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
       _metadataRefreshScheduled = false;
       if (!mounted || _disposing || widget.roomLease.canceled) return;
       final next = widget.roomLease.roomInfo;
-      var changed = next.name != roomInfo.name ||
+      final directIdentityChanged = next.isDirect != roomInfo.isDirect ||
+          next.directPeerId != roomInfo.directPeerId ||
+          next.directIdentityConflict != roomInfo.directIdentityConflict;
+      var changed = directIdentityChanged ||
+          next.name != roomInfo.name ||
           next.canMentionAll != roomInfo.canMentionAll ||
           next.members.length != roomInfo.members.length;
       if (!changed && !identical(next.members, roomInfo.members)) {
@@ -2357,6 +2388,9 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
           _rowPresentationRevision++;
           joinedMemberCount = _joinedMembers.length;
         });
+        if (directIdentityChanged && next.isDirect && _canDispatch) {
+          _startLiveRoomWork();
+        }
       }
     });
   }
@@ -2484,7 +2518,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     } finally {
       if (mounted && !_disposing) setState(() => _persistingText = false);
     }
-    if (!_textOwnerActive() || !identical(manager, _outbox)) return;
+    if (!_roomOwnerActive() || !identical(manager, _outbox)) return;
     if (row == null) {
       _showMediaMessage('消息无法保存到本机，请检查存储空间后重试；输入已保留');
       return;
@@ -2681,29 +2715,31 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
   /// 全屏播放视频消息：磁盘缓存优先（二次打开零下载），
   /// 在途去重防双击双载；播放器直接使用缓存文件。
   /// 对端是否仍是好友（身份缓存权威；群聊不适用此门）。
-  bool _peerIsFriend() {
-    if (isGroup) return true;
-    final selfId = roomInfo.currentUserId;
-    final peers =
-        roomInfo.members.where((m) => m.id != selfId).toList(growable: false);
-    if (peers.length != 1) return true; // 群聊/异常：放行（群权限另有体系）
-    // 曾打开的会话但已删除好友：身份缓存查无此人 → 非好友。
-    return _identityCache.contactsByMatrixId[peers.first.id] != null;
+  bool _peerIsFriend() => isGroup || _peerUserId() != null;
+
+  String? get _directInteractionPeerId {
+    if (isGroup || roomInfo.directIdentityConflict) return null;
+    return roomInfo.directPeerId ??
+        roomInfo.members
+            .where((m) => m.id != roomInfo.currentUserId)
+            .singleOrNull
+            ?.id;
   }
 
   /// 单聊对端的业务 userId（拉黑状态以业务 userId 为键；群聊返回 null）。
-  String? _peerUserId() {
-    if (isGroup) return null;
-    final selfId = roomInfo.currentUserId;
-    final peers =
-        roomInfo.members.where((m) => m.id != selfId).toList(growable: false);
-    if (peers.length != 1) return null;
-    return _identityCache.contactsByMatrixId[peers.first.id]?.userId;
-  }
+  String? _peerUserId() =>
+      _identityCache.contactsByMatrixId[_directInteractionPeerId]?.userId;
 
   /// 规格§八：聊天详情页头像 → APP 自己的好友/用户资料页（禁止打开
   /// Matrix Profile）。好友直开；非好友走业务检索（同一 APP 页面）。
   Future<void> _openPeerProfile(String matrixUserId) {
+    if (!isGroup) {
+      if (!_roomOwnerActive()) return Future<void>.value();
+      final contact = _directDetailsContact;
+      if (contact != null && contact.matrixUserId == matrixUserId) {
+        return _openContact(contact);
+      }
+    }
     if (!_canDispatch) return Future<void>.value();
     final member = _member(matrixUserId);
     return openGroupMemberProfile(
@@ -3920,27 +3956,43 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
         ),
       );
 
-  Future<void> _openContact(ContactDetails contact) => !_canDispatch
-      ? Future<void>.value()
-      : Navigator.push(
-          context,
-          MotionPageRoute(
-            builder: (_) => ContactProfilePage(
-              api: widget.api,
-              identityCache: _identityCache,
-              initialContact: contact,
-              onMessage: widget.onMessage,
-              onVoice: widget.onVoice,
-              onVideo: widget.onVideo,
-              onContactUpdated: (updated) =>
-                  _identityCache.applyUpdatedContact(updated.toSummary()),
-              onContactDeleted: _identityCache.removeContact,
-            ),
-          ),
-        );
+  ContactDetails? get _directDetailsContact {
+    if (roomInfo.directIdentityConflict) return null;
+    final id = roomInfo.directPeerId;
+    if (id == null) return peer;
+    return contactsByMatrixId[id] ?? (peer?.matrixUserId == id ? peer : null);
+  }
+
+  bool get _canOpenDetails => isGroup
+      ? _canDispatch
+      : _roomOwnerActive() && (_canDispatch || _directDetailsContact != null);
+
+  Future<void> _openContact(ContactDetails contact) async {
+    if (!_canOpenDetails) return;
+    final localOnly = !_canDispatch;
+    if (localOnly && _directDetailsContact?.userId != contact.userId) return;
+    await Navigator.push<bool>(
+      context,
+      MotionPageRoute(
+        builder: (_) => localOnly
+            ? CachedContactProfilePage(contact: contact)
+            : ContactProfilePage(
+                api: widget.api,
+                identityCache: _identityCache,
+                initialContact: contact,
+                onMessage: widget.onMessage,
+                onVoice: widget.onVoice,
+                onVideo: widget.onVideo,
+                onContactUpdated: (updated) =>
+                    _identityCache.applyUpdatedContact(updated.toSummary()),
+                onContactDeleted: _identityCache.removeContact,
+              ),
+      ),
+    );
+  }
 
   Future<void> _openConversationDetails() async {
-    if (!_canDispatch) return;
+    if (!_canOpenDetails) return;
     if (isGroup) {
       final infoController = GroupChatInfoController(
         widget.roomLease.openGroupChatInfoGateway(),
@@ -4026,17 +4078,27 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
       infoController.dispose();
       return;
     }
+    final contact = _directDetailsContact;
+    if (!_canDispatch) {
+      if (contact != null) await _openContact(contact);
+      return;
+    }
+    final mappedPeerId = roomInfo.directPeerId ?? contact?.matrixUserId;
     MatrixRoomMemberSnapshot? member;
     for (final participant in roomInfo.members) {
-      if (participant.id != roomInfo.currentUserId) {
+      if (participant.id != roomInfo.currentUserId &&
+          (mappedPeerId == null || participant.id == mappedPeerId)) {
         member = participant;
         break;
       }
     }
-    final contact = peer;
-    final peerId = contact?.matrixUserId ?? member?.id;
-    if (peerId == null) return;
-    final peerName = contact?.displayName ?? member?.displayName ?? peerId;
+    final peerId = mappedPeerId ?? member?.id;
+    if (peerId == null) {
+      _showMediaMessage('好友资料正在同步，请稍后重试');
+      return;
+    }
+    final peerName =
+        contact?.displayName ?? member?.displayName ?? localPart(peerId);
     final avatarUrl = contact?.avatarUrl ?? member?.avatarUri?.toString();
     await Navigator.push<void>(
       context,
@@ -4056,7 +4118,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
           onAddMember: () {
             final withPeer = widget.onCreateGroupWithPeer;
             if (withPeer != null) {
-              withPeer(peer?.matrixUserId ?? roomInfo.directPeerId);
+              withPeer(peerId);
             } else {
               widget.onCreateGroup();
             }
@@ -6507,8 +6569,10 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     _latestReadingDistance = 0;
     _explicitHistoryReturn = false;
     _showReturnLatest.value = false;
+    _returningToLatest = true;
     _timelineRevision.value++;
     await WidgetsBinding.instance.endOfFrame;
+    _returningToLatest = false;
     if (mounted && messageScrollController.hasClients) {
       messageScrollController
           .jumpTo(messageScrollController.position.minScrollExtent);
@@ -6693,6 +6757,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
   final _showReturnLatest = ValueNotifier<bool>(false);
   double _latestReadingDistance = 0;
   bool _explicitHistoryReturn = false;
+  bool _returningToLatest = false;
   int _rowPresentationRevision = 0;
   Object? _rowPresentationStamp;
 
@@ -6869,6 +6934,40 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
   Object? _timelineBuildStamp;
   Widget? _retainedTimeline;
 
+  void _observeReadableFrame(List<RoomMessageViewModel> messages) {
+    final trace = widget.performanceTrace;
+    if (trace == null ||
+        !trace.awaitsRoomReadableFrame ||
+        messages.isEmpty ||
+        (errorMessage != null && controller != null)) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          _disposing ||
+          widget.roomLease.canceled ||
+          !trace.awaitsRoomReadableFrame ||
+          ModalRoute.of(context)?.isCurrent == false) {
+        return;
+      }
+      // The timeline projection excludes encrypted placeholders. Require an
+      // actual synced text bubble intersecting the laid-out viewport.
+      final visibleText = TimelineScrollAnchor.visibleBoundaryEventId(
+        _stableMessageKeys,
+        _timelineViewportKey,
+        messages.reversed
+            .where((message) =>
+                message.kind == RoomMessageKind.text &&
+                !message.isRecalled &&
+                !message.isSdkLocalEcho &&
+                message.text.trim().isNotEmpty)
+            .map((message) => message.stableId),
+        earlier: true,
+      );
+      if (visibleText != null) trace.recordRoomReadableFrame();
+    });
+  }
+
   Widget _buildTimeline() {
     // Keep only the current bounded timeline subtree. Composer/IME changes can
     // relayout it through normal constraints without filtering, reindexing or
@@ -6885,6 +6984,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     }
     _timelineBuildStamp = stamp;
     final messages = _visibleMessages();
+    _observeReadableFrame(messages);
     final list = GestureDetector(
       key: _timelineViewportKey,
       behavior: HitTestBehavior.translucent,
@@ -6924,6 +7024,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
                     },
                     latestFollowRequested: () =>
                         latestMessageAnchor.followingLatest,
+                    returnToLatestRequested: () => _returningToLatest,
                     followLatest: !_shiftingWindow &&
                         !(controller?.hasLaterWindow ?? false) &&
                         !(controller?.isViewingHistoryContext ?? false),
@@ -7004,7 +7105,8 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
             ) ??
             allMessages)
         : const <RoomMessageViewModel>[];
-    return WeChatPageScaffold.navigation(
+    final titleContact = isGroup ? peer : _directDetailsContact;
+    final page = WeChatPageScaffold.navigation(
       backgroundColor: WeChatColors.pageBackground(context),
       navigationBar: CupertinoNavigationBar(
         backgroundColor: WeChatColors.navigationBackground(context),
@@ -7012,13 +7114,16 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
         enableBackgroundFilterBlur: false,
         middle: CupertinoButton(
           padding: EdgeInsets.zero,
-          onPressed:
-              !_canDispatch || peer == null ? null : () => _openContact(peer!),
+          onPressed: !_canOpenDetails || titleContact == null
+              ? null
+              : () => _openContact(titleContact),
           child: WeChatNavTitle(
             _navigationTitle,
-            supportIdentities: isGroup ? null : _supportIdentities,
-            matrixUserId:
-                isGroup ? null : (roomInfo.directPeerId ?? peer?.matrixUserId),
+            supportIdentities:
+                isGroup || !_canDispatch ? null : _supportIdentities,
+            matrixUserId: isGroup || roomInfo.directIdentityConflict
+                ? null
+                : (roomInfo.directPeerId ?? peer?.matrixUserId),
           ),
         ),
         trailing: Row(
@@ -7027,10 +7132,11 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
             CupertinoButton(
               key: const Key('chat-details'),
               padding: const EdgeInsets.symmetric(horizontal: 4),
-              onPressed: !_canDispatch
+              onPressed: !_canOpenDetails
                   ? null
                   : () => _trackAction(_openConversationDetails),
-              child: const Icon(ChangliaoIcons.more, size: 22),
+              child: const Icon(ChangliaoIcons.more,
+                  size: 22, semanticLabel: '更多'),
             ),
           ],
         ),
@@ -7297,6 +7403,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
         ),
       ),
     );
+    return ConversationFocusScope(child: page);
   }
 }
 

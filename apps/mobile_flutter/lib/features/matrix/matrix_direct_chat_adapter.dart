@@ -2,19 +2,30 @@ import 'dart:developer' as developer;
 
 import 'package:matrix/matrix.dart';
 
+import 'direct_chat_account_data.dart';
 import 'direct_chat_controller.dart';
+import 'direct_invitation_auto_join.dart';
 
 final class MatrixDirectChatBackend implements DirectChatBackend {
-  const MatrixDirectChatBackend(this.client);
+  const MatrixDirectChatBackend(this.client, {this.ownerCurrent});
   final Client client;
+  final bool Function()? ownerCurrent;
+
+  void _requireCurrentOwner() {
+    if (ownerCurrent?.call() == false) {
+      throw StateError('E2EE_LIFECYCLE_ACCESS_REVOKED');
+    }
+  }
 
   /// Open the business directory's canonical room, including an invitation
   /// that has not yet appeared in the local room list.
   Future<DirectChatRoom> openCanonicalRoom(String roomId,
       {String? matrixUserId}) async {
+    _requireCurrentOwner();
     var room = client.getRoomById(roomId);
     if (room == null || room.membership != Membership.join) {
       await client.joinRoomById(roomId).timeout(const Duration(seconds: 15));
+      _requireCurrentOwner();
       if (client.getRoomById(roomId)?.membership != Membership.join) {
         await client
             .waitForRoomInSync(roomId, join: true)
@@ -22,6 +33,7 @@ final class MatrixDirectChatBackend implements DirectChatBackend {
       }
       room = client.getRoomById(roomId);
     }
+    _requireCurrentOwner();
     var snapshot = await waitForRoom(roomId);
     // The clicked contact supplies the peer; account metadata may be absent or
     // stale. Legacy callers can infer it only when they have enough room state.
@@ -38,17 +50,22 @@ final class MatrixDirectChatBackend implements DirectChatBackend {
       target: target,
       me: client.userID ?? '',
     );
-    if (target.isNotEmpty &&
-        (room?.isDirectChat != true || room?.directChatMatrixID != target)) {
+    _requireCurrentOwner();
+    final self = client.userID;
+    if (room != null &&
+        self != null &&
+        target.isNotEmpty &&
+        room.directChatMatrixID != target) {
       try {
-        // m.direct is account data. It does not produce a room sync event.
-        await Room(id: roomId, client: client)
-            .addToDirectChat(target)
-            .timeout(const Duration(seconds: 15));
+        await recordDirectChat(room, target,
+            self: self, allowInvitedPeer: true, ownerCurrent: ownerCurrent);
+      } on DirectChatRosterMismatch {
+        rethrow;
       } catch (_) {
         // Metadata repair can be retried when this room is opened again.
       }
     }
+    _requireCurrentOwner();
     return snapshot;
   }
 
@@ -60,6 +77,7 @@ final class MatrixDirectChatBackend implements DirectChatBackend {
     required String target,
     required String me,
   }) async {
+    _requireCurrentOwner();
     if (_isHealthy(snapshot, target: target, me: me)) return snapshot;
     final room = client.getRoomById(snapshot.roomId);
     if (room == null || target.isEmpty || me.isEmpty || target == me) {
@@ -70,6 +88,7 @@ final class MatrixDirectChatBackend implements DirectChatBackend {
     if (_isHealthy(snapshot, target: target, me: me)) return snapshot;
     for (var attempt = 0; attempt < 4; attempt++) {
       await Future<void>.delayed(const Duration(milliseconds: 300));
+      _requireCurrentOwner();
       final candidate = await _snapshot(room, refreshMembers: true);
       if (_isHealthy(candidate, target: target, me: me)) return candidate;
       snapshot = candidate;
@@ -96,6 +115,7 @@ final class MatrixDirectChatBackend implements DirectChatBackend {
 
   @override
   Future<DirectChatRoom?> findJoinedDirectRoom(String matrixUserId) async {
+    _requireCurrentOwner();
     final roomId = client.getDirectChatFromUserId(matrixUserId);
     if (roomId != null) {
       final room = client.getRoomById(roomId);
@@ -107,26 +127,15 @@ final class MatrixDirectChatBackend implements DirectChatBackend {
     }
     // 新好友场景：对方创建 DM 后我方尚处于「受邀未加入」状态。自动接受
     // 邀请并补写 m.direct，否则会重复建第二个房间或直接报错。
+    final self = client.userID;
+    if (self == null) return null;
     for (final room in client.rooms) {
-      if (room.membership != Membership.invite || !room.isDirectChat) continue;
-      // Invited users cannot request /members yet. Use stripped invite state.
-      final invitation = room.getState(EventTypes.RoomMember, client.userID!);
-      if (invitation?.senderId != matrixUserId ||
-          invitation?.content['is_direct'] != true ||
-          room.directChatMatrixID != matrixUserId) {
-        continue;
-      }
-      await room.join();
-      if (client.getRoomById(room.id)?.membership != Membership.join) {
-        await client
-            .waitForRoomInSync(room.id, join: true)
-            .timeout(const Duration(seconds: 15));
-      }
-      final joined = client.getRoomById(room.id);
-      if (joined != null && joined.membership == Membership.join) {
-        await joined.addToDirectChat(matrixUserId);
-        return _snapshot(joined);
-      }
+      if (directInvitationPeer(room, self) != matrixUserId) continue;
+      final joined = await finishFriendDirectInvitation(
+          room, self, matrixUserId,
+          ownerCurrent: ownerCurrent);
+      if (joined == null) throw StateError('Direct chat invitation changed');
+      return _snapshot(joined);
     }
     return null;
   }
@@ -273,11 +282,13 @@ final class MatrixDirectChatBackend implements DirectChatBackend {
     DirectChatRoom snapshot,
     String matrixUserId,
   ) async {
+    _requireCurrentOwner();
     final room = client.getRoomById(snapshot.roomId);
     if (room == null || room.membership != Membership.join) return null;
     if (matrixUserId.isEmpty || matrixUserId == client.userID) return null;
     try {
       snapshot = await _snapshot(room, refreshMembers: true);
+      _requireCurrentOwner();
       if (_isHealthy(snapshot, target: matrixUserId, me: client.userID ?? '')) {
         return snapshot;
       }

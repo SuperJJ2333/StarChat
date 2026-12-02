@@ -17,6 +17,10 @@ final class AppConnectionStatusHub {
   AppConnectionStatusHub._();
   static final shared = AppConnectionStatusHub._();
 
+  // The Matrix SDK retries after three seconds. Allow the next response to
+  // arrive before surfacing a first-sync error.
+  static const _initialSyncErrorGrace = Duration(seconds: 5);
+
   final _status = ValueNotifier(AppConnectionStatus.unknown);
   ValueListenable<AppConnectionStatus> get status => _status;
   Object? _owner;
@@ -31,30 +35,34 @@ final class AppConnectionStatusHub {
     _retryFlight = null;
     _owner = owner;
     _retry = onRetry;
-    var initialSync = true;
+    var initialSyncPending = true;
+    var hasSeenInitialFailure = false;
     Timer? initialErrorTimer;
     void update() {
       if (!identical(_owner, owner)) return;
       final next = map(source.value);
-      if (next == AppConnectionStatus.connected ||
-          next == AppConnectionStatus.offline) {
-        initialSync = false;
-      }
-      if (next == AppConnectionStatus.serviceUnavailable && initialSync) {
-        // Switching accounts may interrupt the first sync. Only surface a
-        // failure if the watchdog still reports that error after settling.
-        initialErrorTimer ??= Timer(const Duration(seconds: 2), () {
-          initialSync = false;
-          update();
-        });
-        _status.value = AppConnectionStatus.loadingAccount;
+      if (next == AppConnectionStatus.connected) initialSyncPending = false;
+      if (next == AppConnectionStatus.serviceUnavailable &&
+          initialSyncPending) {
+        hasSeenInitialFailure = true;
+        if (initialErrorTimer == null) {
+          // An error can persist long enough to offer retry while the first
+          // sync is still pending. Following real progress, give a subsequent
+          // interruption the same grace period.
+          initialErrorTimer = Timer(_initialSyncErrorGrace, () {
+            if (identical(_owner, owner)) {
+              _status.value = AppConnectionStatus.serviceUnavailable;
+            }
+          });
+          _status.value = AppConnectionStatus.loadingAccount;
+        }
         return;
       }
       initialErrorTimer?.cancel();
       initialErrorTimer = null;
-      _status.value = initialSync &&
-              next == AppConnectionStatus.connecting &&
-              _status.value == AppConnectionStatus.loadingAccount
+      _status.value = initialSyncPending &&
+              hasSeenInitialFailure &&
+              next == AppConnectionStatus.connecting
           ? AppConnectionStatus.loadingAccount
           : next;
     }

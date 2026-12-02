@@ -67,33 +67,92 @@ final class MatrixNotificationEventSource implements NotificationEventSource {
   final DateTime Function() now;
   final bool Function() isForeground;
 
-  final StreamController<IncomingNotification> _controller =
-      StreamController<IncomingNotification>.broadcast();
+  final _controller = StreamController<
+      ({
+        int generation,
+        bool hadCursor,
+        IncomingNotification notification
+      })>.broadcast();
   StreamSubscription<SyncUpdate>? _subscription;
-
-  /// 订阅后的首个 sync 是会话恢复的全量同步，跳过防历史消息轰炸。
-  bool _sawFirstSync = false;
+  StreamSubscription<bool>? _cacheSubscription;
+  int _cacheGeneration = 0;
 
   /// 陈旧事件保护：初始增量同步中很久以前的消息不提醒。
   static const _staleWindow = Duration(minutes: 5);
 
   @override
-  Stream<IncomingNotification> get events => _controller.stream;
+  Stream<IncomingNotification> get events {
+    final owner = client.userID;
+    // Account handover can happen after add() and before broadcast delivery.
+    return _controller.stream
+        .where((entry) =>
+            entry.generation == _cacheGeneration &&
+            _currentAccount(owner) &&
+            // The SDK clears prevBatch before awaiting disk and signaling the reset.
+            (!entry.hadCursor || client.prevBatch != null))
+        .map((entry) => entry.notification);
+  }
+
+  bool _currentAccount(String? owner) {
+    final readOwner = readState.accountId;
+    return owner != null &&
+        client.userID == owner &&
+        (readOwner == null || readOwner == owner);
+  }
 
   Future<void> start() async {
     if (_subscription != null) return;
-    _subscription = client.onSync.stream.listen(_handleSync);
+    final owner = client.userID;
+    final cursorAtStart = client.prevBatch;
+    String? lastServerBatch;
+    var awaitingFullSnapshot = false;
+    // clearCache() resets the cursor on this same client before restarting /sync.
+    _cacheSubscription = client.onCacheCleared.stream.listen((_) {
+      _cacheGeneration++;
+      lastServerBatch = null;
+      awaitingFullSnapshot = true;
+    });
+    _subscription = client.onSync.stream.listen((sync) {
+      if (owner == null || !_currentAccount(owner)) {
+        return;
+      }
+      final next = sync.nextBatch;
+      var notify = false;
+      // Local echoes and history updates have no server cursor.
+      if (next.isNotEmpty) {
+        if (awaitingFullSnapshot) {
+          awaitingFullSnapshot = false;
+        } else if (lastServerBatch != null) {
+          notify = next != lastServerBatch;
+        } else {
+          // The SDK restores its cursor asynchronously and may advance it
+          // before the onSync broadcast is delivered.
+          final current = client.prevBatch;
+          final previous = current == next ? cursorAtStart : current;
+          notify = isForeground() &&
+              previous?.isNotEmpty == true &&
+              next != previous &&
+              next != cursorAtStart;
+        }
+        lastServerBatch = next;
+      }
+      if (_controller.hasListener) _handleSync(sync, owner, notify: notify);
+    });
   }
 
   Future<void> stop() async {
-    await _subscription?.cancel();
+    _cacheGeneration++;
+    await Future.wait<void>([
+      if (_subscription != null) _subscription!.cancel(),
+      if (_cacheSubscription != null) _cacheSubscription!.cancel(),
+    ]);
     _subscription = null;
+    _cacheSubscription = null;
   }
 
-  void _handleSync(SyncUpdate sync) {
-    if (!_controller.hasListener) return;
-    if (!_sawFirstSync) {
-      _sawFirstSync = true;
+  void _handleSync(SyncUpdate sync, String currentUserId,
+      {required bool notify}) {
+    if (!notify) {
       sync.rooms?.join?.forEach((roomId, update) {
         readState.observeTimeline(
             roomId,
@@ -110,8 +169,7 @@ final class MatrixNotificationEventSource implements NotificationEventSource {
     }
     final joins = sync.rooms?.join;
     if (joins == null || joins.isEmpty) return;
-    final currentUserId = client.userID;
-    if (currentUserId == null) return;
+
     final cutoff = now().subtract(_staleWindow);
     var notifiableRooms = 0;
     joins.forEach((roomId, update) {
@@ -139,7 +197,11 @@ final class MatrixNotificationEventSource implements NotificationEventSource {
       final notification = _build(roomId, incoming, currentUserId);
       if (notification != null) {
         notifiableRooms++;
-        _controller.add(notification);
+        _controller.add((
+          generation: _cacheGeneration,
+          hadCursor: client.prevBatch != null,
+          notification: notification
+        ));
       }
     });
     // sync 到达诊断（仅在有可通知事件时记录，避免每次心跳刷屏）。

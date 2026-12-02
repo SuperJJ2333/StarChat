@@ -12,6 +12,7 @@ import 'performance_trace_model.dart';
 // Closed enums deliberately prevent identifiers, URLs or content in telemetry.
 enum PerformanceOperation {
   appStartup,
+  interactiveLogin,
   appResume,
   conversationOpen,
   messageSend,
@@ -103,6 +104,7 @@ final class PerformanceMetrics {
 
   final bool enabled;
   final int sampleCapacity;
+  static final _legacyOperationByName = PerformanceOperation.values.asNameMap();
   final _samples = <PerformanceOperation, ListQueue<int>>{};
   final _stageSamples = <PerformanceStage, ListQueue<int>>{};
   final _semanticSamples =
@@ -201,8 +203,8 @@ final class PerformanceMetrics {
     if (!enabled) return;
     if (_recentTraces.length == sampleCapacity) _recentTraces.removeFirst();
     _recentTraces.addLast(trace);
-    record(PerformanceOperation.values.byName(trace.operation.name),
-        trace.totalUs);
+    final legacyOperation = _legacyOperationByName[trace.operation.name];
+    if (legacyOperation != null) record(legacyOperation, trace.totalUs);
     final unit = trace.attemptIndex != null
         ? 'attempt'
         : trace.windowIndex != null

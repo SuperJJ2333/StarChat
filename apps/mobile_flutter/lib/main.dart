@@ -10,6 +10,7 @@ import 'package:matrix/matrix.dart' show Client;
 
 import 'app_home.dart';
 import 'core/app_config.dart';
+import 'core/distribution_open_receipts.dart';
 import 'core/chat_diagnostics.dart';
 import 'core/chat_diagnostics_scope.dart';
 import 'core/chat_diagnostics_spool_store.dart';
@@ -67,6 +68,7 @@ class StartupDependencies {
 Future<void> main({StartupDependencies? dependencies}) async {
   final startupClock = Stopwatch()..start();
   WidgetsFlutterBinding.ensureInitialized();
+  DistributionOpenReceipts.install();
   final startupDiagnostics = StartupDiagnostics(
     spool: FileStartupDiagnosticsSpool(),
     transport: HttpStartupDiagnosticsTransport(
@@ -283,6 +285,9 @@ Future<void> _startApplicationShell(
     );
     admissionAttempt?.onRetire(session.dispose);
     login = DualDomainLoginService(
+      performanceRecorder: PerformanceMetrics.instance.enabled
+          ? PerformanceTraceRecorder.instance
+          : null,
       prepareLocalLogin: () =>
           validateLocalLoginStorageForAuthentication(store),
       business: api,
@@ -404,6 +409,7 @@ Future<void> _startApplicationShell(
       return (cache: cache, load: cache == null ? load : null);
     }
 
+    ({PerformanceTrace trace, int epoch})? pendingHomePerformance;
     final gate = SessionGate(
       controller: session,
       unauthenticatedBuilder: (_) => AuthenticationFlow(
@@ -415,17 +421,46 @@ Future<void> _startApplicationShell(
         onCancelMatrixAccountSwitch: login.cancelAccountSwitch,
         onConfirmNewDeviceRecovery: login.confirmNewDeviceAndLogin,
         onCancelNewDeviceRecovery: login.cancelNewDeviceRecovery,
-        onAuthenticated: session.bootstrap,
+        onAuthenticated: () async {
+          pendingHomePerformance?.trace
+              .finish(result: PerformanceResult.cancelled);
+          final trace = login.takeHomePerformanceTrace();
+          pendingHomePerformance =
+              trace == null ? null : (trace: trace, epoch: api.sessionEpoch);
+          try {
+            await session.bootstrap();
+          } finally {
+            if (identical(trace, pendingHomePerformance?.trace) &&
+                (!verifiedSession.value ||
+                    api.sessionEpoch != pendingHomePerformance?.epoch)) {
+              trace?.finish(result: PerformanceResult.failed);
+              pendingHomePerformance = null;
+            }
+          }
+        },
       ),
       onConfirmNewDeviceRecovery: login.confirmNewDeviceAndLogin,
       authenticatedBuilder: (_) => const SizedBox.shrink(),
       localSessionBuilder: (_, verified) {
         final identity = takePreparedIdentity();
+        final pending = pendingHomePerformance;
         return Stack(fit: StackFit.expand, children: [
         AppHome(
           key: ValueKey(
               (matrix, matrix.userId, matrix.deviceId, api.sessionEpoch)),
           localOnly: !verified,
+          onMessagesUsable: verified && pending != null
+              ? () {
+                  if (!identical(pending.trace, pendingHomePerformance?.trace) ||
+                      pending.epoch != api.sessionEpoch || !verifiedSession.value) {
+                    return;
+                  }
+                  pendingHomePerformance = null;
+                  pending.trace
+                    ..mark(PerformanceStage.homeUsable)
+                    ..finish();
+                }
+              : null,
           outboxStoreFactory: dependencies?.outboxStoreFactory,
           verifiedSession: verifiedSession,
           startupHandoff: currentStartupHandoff(),
@@ -435,6 +470,9 @@ Future<void> _startApplicationShell(
           api: api,
           matrix: matrix,
           onLogout: () async {
+            pendingHomePerformance?.trace
+                .finish(result: PerformanceResult.cancelled);
+            pendingHomePerformance = null;
             ChatDiagnostics.instance.stopSession();
             try {
               await MomentPublishQueues.revoke(api);

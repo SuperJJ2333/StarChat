@@ -1,3 +1,6 @@
+import 'dart:math' as math;
+
+import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter/widgets.dart';
 import '../../ui/chat/message_scroll_locator.dart';
 
@@ -21,6 +24,7 @@ class AnchoredTimelineList extends StatefulWidget {
     this.padding = EdgeInsets.zero,
     this.followLatest = true,
     this.latestFollowRequested,
+    this.returnToLatestRequested,
     this.onOriginRebased,
   });
 
@@ -37,6 +41,9 @@ class AnchoredTimelineList extends StatefulWidget {
   /// The owner cancels this intent when the user navigates away.
   final bool Function()? latestFollowRequested;
 
+  /// A tap on the return button takes precedence over a pending window shift.
+  final bool Function()? returnToLatestRequested;
+
   /// Coordinate correction only; owners must not count it as reader movement.
   final ValueChanged<double>? onOriginRebased;
 
@@ -49,11 +56,15 @@ class _AnchoredTimelineListState extends State<AnchoredTimelineList> {
   String? _centerId;
   bool _followLatestBeforePaint = false;
   double? _viewportHeight;
+  double? _distanceFromLatestBeforeUpdate;
+  double _spaceBelowLatest = 0;
+  bool _userScrolled = false;
 
   bool _shouldFollowLatest() =>
-      widget.followLatest &&
-      (_followLatestBeforePaint ||
-          (widget.latestFollowRequested?.call() ?? false));
+      (widget.returnToLatestRequested?.call() ?? false) ||
+      (widget.followLatest &&
+          (_followLatestBeforePaint ||
+              (widget.latestFollowRequested?.call() ?? false)));
 
   void _correctLayoutPosition(ScrollPosition position, double pixels,
       {bool originRebase = true}) {
@@ -69,6 +80,62 @@ class _AnchoredTimelineListState extends State<AnchoredTimelineList> {
     if (originRebase && delta != 0) widget.onOriginRebased?.call(delta);
   }
 
+  void _followLatestForNextLayout() {
+    _followLatestBeforePaint = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _followLatestBeforePaint = false;
+    });
+  }
+
+  bool _handleScroll(Notification notification) {
+    if (notification is ScrollMetricsNotification) {
+      if (notification.depth == 0) _trimSpaceAfterLayout();
+      return false;
+    }
+    if (notification is! ScrollNotification || notification.depth != 0) {
+      return false;
+    }
+    if ((notification is ScrollStartNotification &&
+            notification.dragDetails != null) ||
+        (notification is UserScrollNotification &&
+            notification.direction != ScrollDirection.idle)) {
+      _userScrolled = true;
+    }
+    if (notification is ScrollEndNotification && _userScrolled) {
+      _userScrolled = false;
+      _trimSpaceAfterLayout(fromScroll: true);
+    }
+    return false;
+  }
+
+  void _trimSpaceAfterLayout({bool fromScroll = false}) {
+    final space = _spaceBelowLatest;
+    if (space == 0) return;
+
+    // Use the laid-out bounds. As newer messages fill the gap, remove only
+    // space beyond the reader's current offset so no painted row moves.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          _spaceBelowLatest != space ||
+          !widget.controller.hasClients) {
+        return;
+      }
+      final position = widget.controller.position;
+      if (!position.hasContentDimensions ||
+          position.isScrollingNotifier.value) {
+        return;
+      }
+      final distance = position.extentBefore;
+      final reachLatest = fromScroll && widget.followLatest && distance < .5;
+      final remaining =
+          reachLatest ? 0.0 : (space - distance).clamp(0.0, space);
+      if (space - remaining < .5) return;
+      if (reachLatest) _followLatestForNextLayout();
+      setState(() => _spaceBelowLatest = remaining);
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
   @override
   void initState() {
     super.initState();
@@ -78,39 +145,40 @@ class _AnchoredTimelineListState extends State<AnchoredTimelineList> {
   @override
   void didUpdateWidget(covariant AnchoredTimelineList oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.followLatest && widget.controller.hasClients) {
-      final position = widget.controller.position;
-      if (position.hasContentDimensions &&
+    final position =
+        widget.controller.hasClients ? widget.controller.position : null;
+    if (position != null && position.hasContentDimensions) {
+      // The old bounds belong to the old center. Remember the real distance
+      // before rebasing onto another row in this same frame.
+      _distanceFromLatestBeforeUpdate ??= position.extentBefore;
+      if (widget.followLatest &&
+          _spaceBelowLatest == 0 &&
           position.extentBefore < .5 &&
           !position.isScrollingNotifier.value) {
         // Keep the original sliver and its existing row elements. Changing the
         // center for each new message reparents every bubble and forces its
         // inherited dependencies to rebuild. Physics applies the new minimum
         // during layout, before paint, after new row heights are known.
-        _followLatestBeforePaint = true;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          _followLatestBeforePaint = false;
-        });
+        _followLatestForNextLayout();
       }
     }
     // Ordinary edits and prepending older rows do not move the coordinate
     // origin. Appending newer rows also preserves it while reading history.
-    final readingHistory = widget.controller.hasClients &&
-        widget.controller.position.hasContentDimensions &&
-        widget.controller.position.extentBefore >= .5 &&
-        !widget.controller.position.isScrollingNotifier.value;
+    final readingHistory = position != null &&
+        position.hasContentDimensions &&
+        (position.extentBefore >= .5 || _spaceBelowLatest > 0) &&
+        !position.isScrollingNotifier.value;
+    final oldLeading = oldWidget.eventIds.firstOrNull == _centerId
+        ? oldWidget.padding.bottom
+        : 0.0;
+    final newLeading =
+        widget.eventIds.firstOrNull == _centerId ? widget.padding.bottom : 0.0;
     if (!readingHistory &&
         _centerId != null &&
         widget.eventIds.contains(_centerId) &&
         (!widget.controller.hasClients ||
             !widget.controller.position.isScrollingNotifier.value ||
             _sameOrderAroundCenter(oldWidget.eventIds, widget.eventIds))) {
-      final oldLeading = oldWidget.eventIds.firstOrNull == _centerId
-          ? oldWidget.padding.bottom
-          : 0.0;
-      final newLeading = widget.eventIds.firstOrNull == _centerId
-          ? widget.padding.bottom
-          : 0.0;
       if (oldLeading != newLeading && widget.controller.hasClients) {
         final position = widget.controller.position;
         _correctLayoutPosition(
@@ -137,6 +205,10 @@ class _AnchoredTimelineListState extends State<AnchoredTimelineList> {
             centerBox.localToGlobal(Offset.zero) & centerBox.size;
         if (centerRect.top >= bounds.top &&
             centerRect.bottom <= bounds.bottom) {
+          if (oldLeading != newLeading) {
+            _correctLayoutPosition(
+                position, position.pixels + newLeading - oldLeading);
+          }
           return;
         }
       }
@@ -173,6 +245,8 @@ class _AnchoredTimelineListState extends State<AnchoredTimelineList> {
     // Start at its newest edge; explicit message locating remains the caller's
     // responsibility.
     _centerId = widget.eventIds.firstOrNull;
+    _spaceBelowLatest = 0;
+    _distanceFromLatestBeforeUpdate = 0;
     if (widget.controller.hasClients) {
       _correctLayoutPosition(widget.controller.position, 0,
           originRebase: false);
@@ -234,27 +308,51 @@ class _AnchoredTimelineListState extends State<AnchoredTimelineList> {
       child: LayoutBuilder(builder: (context, constraints) {
         final previousHeight = _viewportHeight;
         _viewportHeight = constraints.maxHeight;
-        if (previousHeight != null &&
+        final savedDistance = _distanceFromLatestBeforeUpdate;
+        _distanceFromLatestBeforeUpdate = null;
+        if (_shouldFollowLatest()) {
+          _spaceBelowLatest = 0;
+        } else if (previousHeight != null &&
             previousHeight != constraints.maxHeight &&
             widget.controller.hasClients) {
           final position = widget.controller.position;
+          final distance = savedDistance ?? position.extentBefore;
           if (position.hasContentDimensions &&
-              position.extentBefore >= .5 &&
-              !_shouldFollowLatest()) {
+              (distance >= .5 || _spaceBelowLatest > 0)) {
             // Reverse layout is positioned from the bottom. Apply the change
             // once before layout, rebasing both an active simulation and the
             // owner's reading coordinates without cancelling a held drag.
-            _correctLayoutPosition(position,
-                position.pixels + previousHeight - constraints.maxHeight);
+            final growth = constraints.maxHeight - previousHeight;
+            // Keep the old reading position when the expanded viewport has
+            // more space than the newer rows can fill. This lets the framework
+            // keep the adjusted offset inside its valid scroll range.
+            final newPixels = position.pixels - growth;
+            var space = _spaceBelowLatest + growth - distance;
+            if (savedDistance != null && growth > 0) {
+              // The new rows can shrink or disappear in this layout. Reserve
+              // enough for the rebased offset even if their extent is zero.
+              space = math.max(space, -newPixels);
+            }
+            _spaceBelowLatest = space.clamp(0.0, constraints.maxHeight);
+            _correctLayoutPosition(position, newPixels);
           }
         }
-        return CustomScrollView(
-          controller: widget.controller,
-          physics:
-              _FollowTimelineLatestPhysics(shouldFollow: _shouldFollowLatest),
-          reverse: true,
-          center: centerKey,
-          slivers: [if (split > 0) sliver(before: true), sliver(before: false)],
+        _trimSpaceAfterLayout();
+        return NotificationListener<Notification>(
+          onNotification: _handleScroll,
+          child: CustomScrollView(
+            controller: widget.controller,
+            physics:
+                _FollowTimelineLatestPhysics(shouldFollow: _shouldFollowLatest),
+            reverse: true,
+            center: centerKey,
+            slivers: [
+              if (_spaceBelowLatest > 0)
+                SliverToBoxAdapter(child: SizedBox(height: _spaceBelowLatest)),
+              if (split > 0) sliver(before: true),
+              sliver(before: false),
+            ],
+          ),
         );
       }),
     );

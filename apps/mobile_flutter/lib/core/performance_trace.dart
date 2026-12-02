@@ -185,7 +185,10 @@ final class PerformanceTraceRecorder {
     PerformanceHttpMethod? httpMethod,
   }) {
     _syncAnchorSession();
-    final enabled = diagnosticsEnabled &&
+    // An explicit login starts before an authenticated diagnostics generation.
+    // Its bounded measurements stay in the opt-in local metrics window.
+    final localLogin = operation == PerformanceOperationType.interactiveLogin;
+    final enabled = (localLogin ? metrics.enabled : diagnosticsEnabled) &&
         (correlationContext == null ||
             (identical(correlationContext._recorder, this) &&
                 correlationContext.isCurrent));
@@ -194,7 +197,7 @@ final class PerformanceTraceRecorder {
       _frameListenerRegistered =
           metrics.addFrameTimingListener(_onFrameTimings);
     }
-    final generation = _sessionGeneration?.call();
+    final generation = localLogin ? null : _sessionGeneration?.call();
     final inheritId = enabled &&
         parentOperation != null &&
         identical(parentOperation._recorder, this) &&
@@ -334,6 +337,10 @@ final class PerformanceTraceRecorder {
     } catch (_) {
       // A diagnostic sink cannot change completion of the observed operation.
     }
+    if (record.operation == PerformanceOperationType.interactiveLogin ||
+        record.operation == PerformanceOperationType.roomFirstReadable) {
+      return;
+    }
     try {
       onRecord?.call(record);
     } catch (_) {
@@ -346,6 +353,10 @@ final class PerformanceTraceRecorder {
       metrics.recordObservation(observation);
     } catch (_) {
       // Keep expiry bounded even when a diagnostic sink fails.
+    }
+    if (observation.operation == PerformanceOperationType.interactiveLogin ||
+        observation.operation == PerformanceOperationType.roomFirstReadable) {
+      return;
     }
     try {
       onObservation?.call(observation);
@@ -593,11 +604,57 @@ final class PerformanceTrace {
   final _videoTranscodeAttempts = <PerformanceVideoTranscodeAttempt>[];
   bool _recording;
   bool _observationExpired = false;
+  bool _roomReadableRecorded = false;
   bool _checkpointEmitted = false;
   bool _disposed = false;
   PerformanceRecord? _finished;
 
   bool get isRecording => _recording && !_disposed && _finished == null;
+  bool get awaitsRoomReadableFrame => _roomReadableElapsedUs() != null;
+
+  int? _roomReadableElapsedUs() {
+    final action = _stagesUs[PerformanceStage.userAction];
+    final result = _finished?.result;
+    if (operation != PerformanceOperationType.conversationOpen ||
+        !_recorder.metrics.enabled ||
+        _roomReadableRecorded ||
+        _disposed ||
+        !correlationContext.isCurrent ||
+        action == null ||
+        result == PerformanceResult.cancelled ||
+        result == PerformanceResult.failed ||
+        result == PerformanceResult.rejected) {
+      return null;
+    }
+    final elapsed = _recorder._clockUs() - _startedUs - action;
+    return elapsed >= 0 &&
+            elapsed <=
+                PerformanceThresholds.remoteSyncObservationWindow.inMicroseconds
+        ? elapsed
+        : null;
+  }
+
+  /// A local text frame can occur after the open/sync trace has already closed.
+  /// Give the observed frame its own record without extending network timing.
+  void recordRoomReadableFrame() {
+    final elapsed = _roomReadableElapsedUs();
+    if (elapsed == null) return;
+    _roomReadableRecorded = true;
+    _recorder._emit(
+      PerformanceRecord(
+        operationId: operationId,
+        operation: PerformanceOperationType.roomFirstReadable,
+        totalUs: elapsed,
+        stagesUs: {PerformanceStage.firstReadableFrame: elapsed},
+        result: PerformanceResult.success,
+        lifecycle: lifecycle,
+        frames: const PerformanceFrameCounts(),
+        frameAttributionComplete: false,
+      ),
+      _sessionGeneration,
+    );
+  }
+
   bool get isFinished => _disposed || _finished != null;
 
   PerformanceTraceObservation _observation(

@@ -2,6 +2,32 @@ import XCTest
 @testable import Runner
 
 final class RunnerTests: XCTestCase {
+  func testOnlyAnInstallURLByItselfConsumesColdSceneDelivery() throws {
+    let receipt = try XCTUnwrap(URL(string: "chatflow-install://open#" + String(repeating: "ab", count: 32)))
+    let other = try XCTUnwrap(URL(string: "other://open"))
+    XCTAssertTrue(IOSDistributionOpenLink.ownsColdURLs([receipt], hasOtherAction: false))
+    XCTAssertFalse(IOSDistributionOpenLink.ownsColdURLs([], hasOtherAction: false))
+    XCTAssertFalse(IOSDistributionOpenLink.ownsColdURLs([receipt, other], hasOtherAction: false))
+    XCTAssertFalse(IOSDistributionOpenLink.ownsColdURLs([receipt], hasOtherAction: true))
+  }
+  func testDistributionLinkAcceptsOnlyItsExactBrowserURLAndPreservesLaterHandoff() throws {
+    let links = IOSDistributionOpenLink()
+    let ticket = String(repeating: "ab", count: 32)
+    for raw in ["chatflow-install://open/#" + ticket, "chatflow-install://open?#" + ticket,
+                "chatflow-install://u@open#" + ticket, "chatflow-install://open:88#" + ticket,
+                "chatflow-install://open#%61" + String(ticket.dropFirst()),
+                "chatflow-install://open#" + ticket.uppercased(), "other://open#" + ticket] {
+      _ = links.consume(try XCTUnwrap(URL(string: raw)))
+      XCTAssertNil(links.ticket)
+    }
+    XCTAssertFalse(links.consume(try XCTUnwrap(URL(string: "other://open#" + ticket))))
+    XCTAssertTrue(links.consume(try XCTUnwrap(URL(string: "chatflow-install://open#" + ticket))))
+    XCTAssertEqual(links.ticket, ticket)
+    links.saved("wrong")
+    XCTAssertEqual(links.ticket, ticket)
+    links.saved(ticket)
+    XCTAssertNil(links.ticket)
+  }
   private let now: TimeInterval = 1_800_000_000
   private func payload(_ call: String = "opaque-call") -> [String: Any] {
     ["call_id": call, "room_id": "!room:server", "video": true, "expires_at": now + 30]

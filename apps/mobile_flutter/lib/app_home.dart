@@ -58,6 +58,7 @@ import 'features/moments/moment_publish_coordinator.dart';
 import 'features/contacts/contacts_page.dart';
 import 'features/contacts/scan_qr_page.dart';
 import 'features/contacts/contact_models.dart';
+import 'features/contacts/contact_profile_sections.dart';
 import 'features/contacts/user_display_name_resolver.dart';
 import 'features/discovery/discovery_page.dart';
 import 'features/moments/personal_moments_page.dart';
@@ -213,6 +214,7 @@ final class AppHome extends StatefulWidget {
     this.localOnly = false,
     this.outboxStoreFactory,
     this.verifiedSession,
+    this.onMessagesUsable,
   });
 
   final BusinessApiClient api;
@@ -238,6 +240,7 @@ final class AppHome extends StatefulWidget {
 
   /// Synchronous revocation signal; transport closes before the next UI frame.
   final ValueListenable<bool>? verifiedSession;
+  final VoidCallback? onMessagesUsable;
 
   @override
   State<AppHome> createState() => _AppHomeState();
@@ -1065,7 +1068,10 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
       if (!_currentStartup(generation)) return;
       final getuiGateway = Uri.tryParse(AppConfig.getuiPushGatewayUrl);
       if (getuiGateway != null) {
-        final getui = GetuiPushTokenProvider();
+        final getui = GetuiPushTokenProvider(
+          verifiedSession: _dispatchReady,
+          isScopeCurrent: () => _currentStartup(generation),
+        );
         _pushTokenProviders.add(getui);
         await getui.initialize();
         if (!_currentStartup(generation)) return;
@@ -2592,6 +2598,17 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
 
   Future<void> _openPendingConversation(ContactDetails contact,
       {PerformanceTrace? trace}) async {
+    final matrix = widget.matrix;
+    final owner = matrix.sendPreparationIdentity;
+    final api = widget.api;
+    final epoch = api.sessionEpoch;
+    bool ownerCurrent() =>
+        mounted &&
+        !_disposed &&
+        identical(widget.matrix, matrix) &&
+        matrix.sendPreparationIdentity == owner &&
+        identical(widget.api, api) &&
+        api.sessionEpoch == epoch;
     final cache = await _identityCache();
     final authoritative = await resolveFriendContact(cache, contact);
     final matrixUserId = authoritative.matrixUserId.trim();
@@ -2600,7 +2617,7 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
     }
     Future<DirectChatRoom> openRoom() => directChats.open(matrixUserId);
 
-    if (!mounted) {
+    if (!mounted || !ownerCurrent()) {
       trace?.dispose();
       return;
     }
@@ -2611,16 +2628,54 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
       navigator.popUntil((route) => identical(route, existing));
       return;
     }
+    ContactDetails? currentContact() {
+      if (!ownerCurrent()) return null;
+      final current = cache.contactDetailsByUserId(authoritative.userId);
+      return current?.matrixUserId.trim() == matrixUserId ? current : null;
+    }
+
+    bool canSend() {
+      final current = currentContact();
+      return current != null && !blockedContacts.isBlocked(current.userId);
+    }
+
+    Future<void> openContact(BuildContext pendingContext) async {
+      final current = currentContact();
+      if (current == null || ModalRoute.of(pendingContext)?.isCurrent != true) {
+        return;
+      }
+      await navigator.push<bool>(MotionPageRoute(
+        builder: (_) => _hasVerifiedSession
+            ? ContactProfilePage(
+                api: api,
+                initialContact: current,
+                identityCache: cache,
+                onMessage: _openMessage,
+                onVoice: (contact) => _openCall(contact, CallMediaType.audio),
+                onVideo: (contact) => _openCall(contact, CallMediaType.video),
+              )
+            : CachedContactProfilePage(contact: current),
+      ));
+    }
+
+    final changes = Listenable.merge([cache, blockedContacts, _dispatchReady]);
     var pendingOpenFailed = false;
     final route = MotionPageRoute<PendingConversationResult>(
-        builder: (_) => PendingConversationPage(
-            performanceTrace: trace,
-            contact: authoritative,
-            openRoom: openRoom,
-            onFailure: (_) => pendingOpenFailed = true,
-            networkState: NetworkStateManager.shared?.state,
-            outbox: _outbox,
-            recovery: _outboxRecovery));
+        builder: (pendingContext) => ListenableBuilder(
+            listenable: changes,
+            builder: (_, __) => PendingConversationPage(
+                performanceTrace: trace,
+                contact: authoritative,
+                openRoom: openRoom,
+                dispatchReady: _dispatchReady.value,
+                canSendToContact: canSend,
+                onOpenContact: currentContact() == null
+                    ? null
+                    : () => openContact(pendingContext),
+                onFailure: (_) => pendingOpenFailed = true,
+                networkState: NetworkStateManager.shared?.state,
+                outbox: _outbox,
+                recovery: _outboxRecovery)));
     _pendingConversationRoutes[matrixUserId] = route;
     trace?.mark(PerformanceStage.routePushStarted);
     PendingConversationResult? result;
@@ -2631,7 +2686,11 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
         _pendingConversationRoutes.remove(matrixUserId);
       }
     }
-    if (!mounted || result == null || result.roomId.isEmpty) {
+    final confirmed = currentContact();
+    if (confirmed == null ||
+        blockedContacts.isBlocked(confirmed.userId) ||
+        result == null ||
+        result.roomId.isEmpty) {
       if (trace?.isRecording == true) {
         trace!.finish(
           result: pendingOpenFailed
@@ -2647,8 +2706,8 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
     // 房间就绪：按既有唯一入口进入 RoomPage；排队消息作为初始 outbox 发送
     // （弱网/无网时由消息状态机继续“等待发送”并在恢复后重试）。
     await _openManagedRoom(result.roomId,
-        roomName: authoritative.displayName,
-        initialContact: authoritative,
+        roomName: confirmed.displayName,
+        initialContact: confirmed,
         source: RoomOpenSource.contactProfile,
         outboxLocalIds: result.outboxLocalIds,
         performanceTrace: trace);
@@ -3428,6 +3487,7 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
       themeController: widget.themeController,
       previewOnly: widget.localOnly || !_matrixReady,
       localNavigation: true,
+      onUsableFrame: widget.onMessagesUsable,
       onCreateGroup: _createGroupChat,
       onMessage: _openMessage,
       onVoice: (contact) => _openCall(contact, CallMediaType.audio),

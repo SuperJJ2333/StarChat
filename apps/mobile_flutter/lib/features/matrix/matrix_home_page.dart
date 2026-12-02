@@ -302,6 +302,7 @@ class MatrixHomePage extends StatefulWidget {
     this.onConversationRowBuild,
     this.performanceTrace,
     this.startupHandoff,
+    this.onUsableFrame,
   });
   final BusinessApiClient api;
   final MatrixSdkE2eeClient matrix;
@@ -319,6 +320,7 @@ class MatrixHomePage extends StatefulWidget {
   final PerformanceTrace? performanceTrace;
   final MatrixHomeHandoff? startupHandoff;
   final VoidCallback? onUnreadChanged;
+  final VoidCallback? onUsableFrame;
 
   /// 房间页面的统一打开入口（AppHome 注入）。消息列表只负责等待动画、
   /// 已读/未读与展示数据，RoomLease 与 RoomPage 路由由 AppHome 的
@@ -347,6 +349,7 @@ class _MatrixHomePageState extends State<MatrixHomePage>
   bool _initialSnapshotSettled = false;
   bool _initialSnapshotFailed = false;
   bool _localSnapshotFailed = false;
+  bool _usableFrameReported = false;
 
   void _finishInitialPerformanceTrace() {
     if (!_initialFirstFrameRendered || !_initialSnapshotSettled) return;
@@ -537,7 +540,13 @@ class _MatrixHomePageState extends State<MatrixHomePage>
       await identities.preload();
       if (!current()) return;
       final joined = await matrix.conversations.autoJoinDirectInvites(
-          identities.contactsByMatrixId.keys.toSet(), _directJoinInFlight);
+          identities.contactsByMatrixId.keys.toSet(), _directJoinInFlight,
+          isCurrentFriend: (peer) {
+        final contact = identities.contactsByMatrixId[peer];
+        return current() &&
+            contact != null &&
+            !blockedContacts.isBlocked(contact.userId);
+      });
       if (!current()) return;
       final now = DateTime.now();
       if (!forceDirectory &&
@@ -1581,11 +1590,30 @@ class _MatrixHomePageState extends State<MatrixHomePage>
       child: SafeArea(
         child: Builder(builder: (context) {
           final invites = _pendingInviteRooms;
-          final body = rooms.isEmpty &&
-                  foldedRooms.isEmpty &&
-                  invites.isEmpty &&
-                  pendingSupport.isEmpty
-              ? (!_hasClientSnapshot || _unresolvedRoomCount > 0
+          final empty = rooms.isEmpty &&
+              foldedRooms.isEmpty &&
+              invites.isEmpty &&
+              pendingSupport.isEmpty;
+          final loading = !_hasClientSnapshot || _unresolvedRoomCount > 0;
+          final reportUsableFrame = widget.onUsableFrame;
+          if (reportUsableFrame != null &&
+              !_usableFrameReported &&
+              !widget.previewOnly &&
+              _hasClientSnapshot &&
+              (!empty || !loading)) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted ||
+                  _usableFrameReported ||
+                  widget.previewOnly ||
+                  !identical(reportUsableFrame, widget.onUsableFrame)) {
+                return;
+              }
+              _usableFrameReported = true;
+              reportUsableFrame();
+            });
+          }
+          final body = empty
+              ? (loading
                   ? Center(
                       child: _localSnapshotFailed
                           ? Column(mainAxisSize: MainAxisSize.min, children: [

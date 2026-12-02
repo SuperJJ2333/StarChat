@@ -11,6 +11,16 @@ abstract interface class PushTokenProvider {
   Future<void> dispose();
 }
 
+/// A provider whose normal token lookup may start the SDK. During account
+/// cleanup, read a previously issued token without starting registration.
+abstract interface class PassivePushTokenLookup implements PushTokenProvider {
+  /// An old registration must stop as soon as its verified home is revoked.
+  /// Cleanup may still use the previously assigned token.
+  bool get registrationAllowed;
+
+  Future<String?> existingToken();
+}
+
 /// 默认实现：无推送配置（FCM 凭据缺失/平台不支持）。
 /// token 恒为 null → MatrixPusherService 不注册 pusher，
 /// Matrix 同步通道（前台服务保活）照常工作。
