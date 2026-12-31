@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:convert';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show debugPrint, kDebugMode;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
@@ -13,6 +14,8 @@ import 'package:liuhetong_mobile/core/session_store.dart';
 import 'package:liuhetong_mobile/features/matrix/emoji_preview_cache.dart';
 import 'package:liuhetong_mobile/features/matrix/room_image_preview_cache.dart';
 
+import 'support/simulator_media_fixture.dart';
+
 /// Must run on the actual Android/iOS candidate. No mocked channel/factory,
 /// credentials, Matrix session, network, or media library permission required.
 void main() {
@@ -20,12 +23,13 @@ void main() {
   for (final metadataFirst in [true, false]) {
     testWidgets(
         'native cold ${metadataFirst ? 'metadata' : 'Matrix cipher'} '
-        'first protects pending originals and preserves database formats',
+        'first checks storage policy and preserves database formats',
         (tester) async {
       final token = RootIsolateToken.instance!;
       // Each order needs a fresh Dart isolate and hence a fresh sqflite worker.
       final result =
           await Isolate.run(() => _nativeColdOrder((token, metadataFirst)));
+      debugPrint('Outbox storage check: ${result['storage']}');
       expect(result['withinRoot'], isTrue);
       expect(result['stage'], 'queued');
       expect(result['preparedAsFile'], isTrue);
@@ -48,7 +52,21 @@ Future<Map<String, Object?>> _nativeColdOrder(
     (RootIsolateToken, bool) input) async {
   final (token, metadataFirst) = input;
   BackgroundIsolateBinaryMessenger.ensureInitialized(token);
-  final root = await PendingMediaDirectory.directory();
+  late final Directory root;
+  var synthetic = false;
+  try {
+    root = await PendingMediaDirectory.directory();
+  } on PlatformException catch (error) {
+    // The production call must first reject a confirmed nil readback.
+    // All device errors, wrong protection classes and other failures propagate.
+    if (!kDebugMode ||
+        !Platform.isIOS ||
+        !isMissingSimulatorProtection(error)) {
+      rethrow;
+    }
+    synthetic = true;
+    root = await SimulatorMediaFixture.directory();
+  }
   final owner = MediaOutboxOwner(
       accountId: '@synthetic-native:invalid',
       homeserver: 'https://synthetic.invalid',
@@ -62,7 +80,14 @@ Future<Map<String, Object?>> _nativeColdOrder(
   final previewKey =
       'emoji.preview.key.v1.${sha256.convert(utf8.encode(previewNamespace))}';
   final keys = FlutterSecureKeyValueStore();
-  var store = SqliteMediaOutboxStore(owner: owner);
+  SqliteMediaOutboxStore openStore() => synthetic
+      ? SqliteMediaOutboxStore(
+          owner: owner,
+          directory: SimulatorMediaFixture.directory,
+          availableBytes: SimulatorMediaFixture.availableBytes,
+          seal: SimulatorMediaFixture.seal)
+      : SqliteMediaOutboxStore(owner: owner);
+  var store = openStore();
   final cipherFactory =
       createDatabaseFactoryFfi(ffiInit: SQfLiteEncryptionHelper.ffiInit);
   final encryption = SQfLiteEncryptionHelper(
@@ -95,7 +120,7 @@ Future<Map<String, Object?>> _nativeColdOrder(
     final before = await store.verifiedSource(task);
     final withinRoot = p.isWithin(root.absolute.path, before.absolute.path);
     await store.close();
-    store = SqliteMediaOutboxStore(owner: owner);
+    store = openStore();
     final reopened = (await store.byTxid(task.txid))!;
     final bytes = await (await store.verifiedSource(reopened)).readAsBytes();
     final previewId = 'outbox:${owner.scope}:${task.txid}';
@@ -149,6 +174,9 @@ Future<Map<String, Object?>> _nativeColdOrder(
     final cipherHeader = await encryptedFile.read(16);
     await encryptedFile.close();
     return {
+      'storage': synthetic
+          ? 'production rejected nil protection, isolated simulator data'
+          : 'native protection verified',
       'withinRoot': withinRoot,
       'stage': reopened.stage.name,
       'preparedAsFile': reopened.prepared && reopened.asFile,

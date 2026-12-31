@@ -7,7 +7,15 @@ final class IOSMediaStoragePolicy {
   private let manager = FileManager.default
   private enum Failure: Error {
     case unavailable, invalidEntry, protectionUnavailable, backupExclusionUnavailable, capacityUnavailable
+    case protectionMismatch
   }
+
+  #if CHATFLOW_SIMULATOR_MEDIA_FIXTURE && targetEnvironment(simulator)
+  // Only the separate simulator integration channel owns a synthetic namespace.
+  private var synthetic = false
+  #else
+  private var synthetic: Bool { false }
+  #endif
 
   private func base(_ directory: FileManager.SearchPathDirectory) throws -> URL {
     try manager.url(for: directory, in: .userDomainMask,
@@ -44,10 +52,16 @@ final class IOSMediaStoragePolicy {
     try fresh.setResourceValues(values)
     let protection = try manager.attributesOfItem(atPath: path)[.protectionKey]
     let actual = (protection as? FileProtectionType)?.rawValue ?? (protection as? String)
-    guard actual == FileProtectionType.completeUntilFirstUserAuthentication.rawValue
-    else { throw Failure.protectionUnavailable }
     guard try URL(fileURLWithPath: path).resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
     else { throw Failure.backupExclusionUnavailable }
+    guard protection != nil else {
+      #if CHATFLOW_SIMULATOR_MEDIA_FIXTURE && targetEnvironment(simulator)
+      if synthetic { return }
+      #endif
+      throw Failure.protectionUnavailable
+    }
+    guard actual == FileProtectionType.completeUntilFirstUserAuthentication.rawValue
+    else { throw Failure.protectionMismatch }
   }
 
   private func directory(_ name: String, inside parent: URL) throws -> URL {
@@ -64,7 +78,12 @@ final class IOSMediaStoragePolicy {
   }
 
   private func pendingRoot() throws -> URL {
-    try directory("pending-media-v1", inside: base(.applicationSupportDirectory))
+    #if CHATFLOW_SIMULATOR_MEDIA_FIXTURE && targetEnvironment(simulator)
+    if synthetic {
+      return try directory("synthetic-outbox-v1", inside: base(.applicationSupportDirectory))
+    }
+    #endif
+    return try directory("pending-media-v1", inside: base(.applicationSupportDirectory))
   }
 
   func pendingDirectory() throws -> [String: Any] {
@@ -73,7 +92,7 @@ final class IOSMediaStoragePolicy {
         .volumeAvailableCapacityForImportantUsage
     guard let capacity = capacity, capacity >= 0 else { throw Failure.capacityUnavailable }
     return ["path": root.path, "availableBytes": capacity,
-            "protected": true, "backupExcluded": true]
+            "protected": !synthetic, "backupExcluded": true]
   }
 
   private func validId(_ value: String) -> Bool {
@@ -106,7 +125,7 @@ final class IOSMediaStoragePolicy {
       }
       guard found else { throw Failure.unavailable }
     }
-    return ["protected": true, "backupExcluded": true]
+    return ["protected": !synthetic, "backupExcluded": true]
   }
 
   func documentsChatMediaPolicy() throws -> [String: Any] {
@@ -118,10 +137,23 @@ final class IOSMediaStoragePolicy {
   }
 
   static func attach(messenger: FlutterBinaryMessenger) {
-    let policy = IOSMediaStoragePolicy()
+    IOSMediaStoragePolicy().register("chatflow/media_storage", messenger: messenger)
+    #if CHATFLOW_SIMULATOR_MEDIA_FIXTURE && targetEnvironment(simulator)
+    let fixture = IOSMediaStoragePolicy()
+    fixture.synthetic = true
+    fixture.register("chatflow/synthetic_media_storage", messenger: messenger)
+    #endif
+  }
+
+  private func register(_ channel: String, messenger: FlutterBinaryMessenger) {
+    let policy = self
     let queue = DispatchQueue(label: "chatflow.media-storage", qos: .utility)
-    FlutterMethodChannel(name: "chatflow/media_storage", binaryMessenger: messenger)
+    FlutterMethodChannel(name: channel, binaryMessenger: messenger)
         .setMethodCallHandler { call, result in
+      if policy.synthetic && call.method == "documentsChatMediaPolicy" {
+        result(FlutterMethodNotImplemented)
+        return
+      }
       guard ["pendingMediaDirectory", "sealPendingFiles", "documentsChatMediaPolicy"].contains(call.method)
       else { result(FlutterMethodNotImplemented); return }
       queue.async {
@@ -141,9 +173,22 @@ final class IOSMediaStoragePolicy {
           }
           DispatchQueue.main.async { result(value) }
         } catch {
+          // Keep the public error generic. A debug simulator may distinguish
+          // only a missing attribute, never an I/O, exclusion or class error.
+          let detail: String?
+          #if CHATFLOW_SIMULATOR_MEDIA_FIXTURE && targetEnvironment(simulator)
+          if !policy.synthetic, call.method == "pendingMediaDirectory",
+             let reason = error as? Failure, reason == .protectionUnavailable {
+            detail = "simulator_protection_missing"
+          } else {
+            detail = nil
+          }
+          #else
+          detail = nil
+          #endif
           DispatchQueue.main.async {
             result(FlutterError(code: "MEDIA_STORAGE_UNAVAILABLE",
-                message: "Protected media storage unavailable", details: nil))
+                message: "Protected media storage unavailable", details: detail))
           }
         }
       }
