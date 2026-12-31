@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:flutter/cupertino.dart';
 
+import 'core/app_connection_status.dart';
 import 'core/session_bootstrap_controller.dart';
 import 'core/business_auth_contracts.dart';
 import 'ui/components/modern_action_button.dart';
@@ -185,7 +188,8 @@ final class _SessionGateState extends State<SessionGate>
     if (localBuilder != null && _accountAccessible) {
       return _AuthenticatedLayer(
         offline: state.status == SessionBootstrapStatus.offlineAuthenticated,
-        onRetry: widget.controller.bootstrap,
+        controller: widget.controller,
+        cachedShell: true,
         child: localBuilder(context, _isAuthenticated),
       );
     }
@@ -199,12 +203,12 @@ final class _SessionGateState extends State<SessionGate>
             : const _SessionLoadingPage(),
       SessionBootstrapStatus.authenticated => _AuthenticatedLayer(
           offline: false,
-          onRetry: widget.controller.bootstrap,
+          controller: widget.controller,
           child: widget.authenticatedBuilder(context),
         ),
       SessionBootstrapStatus.offlineAuthenticated => _AuthenticatedLayer(
           offline: true,
-          onRetry: widget.controller.bootstrap,
+          controller: widget.controller,
           child: widget.authenticatedBuilder(context),
         ),
       SessionBootstrapStatus.unauthenticated =>
@@ -288,33 +292,89 @@ final class _SessionGateState extends State<SessionGate>
 final class _AuthenticatedLayer extends StatelessWidget {
   const _AuthenticatedLayer({
     required this.offline,
-    required this.onRetry,
+    required this.controller,
     required this.child,
+    this.cachedShell = false,
   });
   final bool offline;
-  final VoidCallback onRetry;
+  final SessionBootstrapController controller;
   final Widget child;
+  final bool cachedShell;
 
   @override
   Widget build(BuildContext context) => Stack(
         fit: StackFit.expand,
         children: [
-          child,
-          Positioned(
-            top: MediaQuery.paddingOf(context).top + 8,
-            left: 16,
-            right: 16,
-            child: AnimatedSwitcher(
-              duration: const Duration(milliseconds: 180),
-              child: offline
-                  ? NetworkStatusCapsule(
-                      key: const ValueKey('offline-capsule'),
-                      onRetry: onRetry,
-                    )
-                  : const SizedBox.shrink(key: ValueKey('online-capsule')),
-            ),
+          SessionNetworkScope(
+            sessionOffline: offline,
+            cachedShell: cachedShell,
+            child: child,
           ),
+          if (offline)
+            Positioned(
+              top: MediaQuery.paddingOf(context).top + 8,
+              left: 16,
+              right: 16,
+              child: cachedShell
+                  ? _CachedSessionNotice(
+                      key: ObjectKey(controller), controller: controller)
+                  : NetworkStatusCapsule(
+                      key: const ValueKey('offline-capsule'),
+                      onRetry: controller.bootstrap,
+                    ),
+            ),
         ],
+      );
+}
+
+/// Session fallback can mean a single timed-out request, including Matrix
+/// sync. Let the foreground heartbeat recheck before reporting an outage.
+final class _CachedSessionNotice extends StatefulWidget {
+  const _CachedSessionNotice({super.key, required this.controller});
+  final SessionBootstrapController controller;
+
+  @override
+  State<_CachedSessionNotice> createState() => _CachedSessionNoticeState();
+}
+
+final class _CachedSessionNoticeState extends State<_CachedSessionNotice> {
+  late final Timer _check;
+  late final Timer _grace;
+  bool _expired = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _check = Timer(const Duration(seconds: 2), () {
+      if (widget.controller.state.status ==
+          SessionBootstrapStatus.offlineAuthenticated) {
+        unawaited(widget.controller.checkSessionValidity());
+      }
+    });
+    _grace = Timer(
+        const Duration(seconds: 5), () => setState(() => _expired = true));
+  }
+
+  @override
+  void dispose() {
+    _check.cancel();
+    _grace.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      ValueListenableBuilder<AppConnectionStatus>(
+        valueListenable: AppConnectionStatusHub.shared.status,
+        builder: (context, status, _) {
+          final offline = status == AppConnectionStatus.offline;
+          if (!offline && !_expired) return const SizedBox.shrink();
+          return NetworkStatusCapsule(
+            key: const ValueKey('offline-capsule'),
+            label: offline ? '网络不可用，点击重试' : '连接尚未恢复，点击重试',
+            onRetry: widget.controller.bootstrap,
+          );
+        },
       );
 }
 

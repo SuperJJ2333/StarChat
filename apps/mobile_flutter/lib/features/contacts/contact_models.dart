@@ -21,7 +21,9 @@ final class ContactSummary {
   factory ContactSummary.fromJson(Map<String, dynamic> json) => ContactSummary(
         userId: json['user_id'] as String,
         username: json['username'] as String,
-        matrixUserId: json['matrix_user_id'] as String,
+        // `/friends` 条目契约允许 matrix_user_id 为 null（服务端代建好友
+        // 尚未绑定 Matrix 身份时）；一条 null 不得中断整份目录解析。
+        matrixUserId: json['matrix_user_id']?.toString() ?? '',
         nickname: json['nickname']?.toString(),
         remark: json['remark']?.toString(),
         avatarUrl: json['avatar_url']?.toString(),

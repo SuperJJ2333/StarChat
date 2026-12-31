@@ -1224,6 +1224,23 @@ final class MatrixConversationCapability {
           isCurrentFriend: isCurrentFriend,
           ownerCurrent: _owner._directChatOwnerFor(client)));
 
+  /// Peers of pending direct invitations, reusing the existing
+  /// [directInvitationPeer] admission rules. Unlike
+  /// [autoJoinDirectInvites] this list is independent of the local friend
+  /// directory, so server-created friendships (the auto-added support agent)
+  /// can be confirmed against the business API before joining.
+  Future<List<String>> pendingDirectInvitationPeers() =>
+      _owner._withClient((client) async {
+        final self = client.userID;
+        if (self == null) return const <String>[];
+        final peers = <String>[];
+        for (final room in client.rooms) {
+          final peer = directInvitationPeer(room, self);
+          if (peer != null) peers.add(peer);
+        }
+        return peers;
+      });
+
   /// m.direct 目录收敛：同一 peer 的多个已加入房间重写为单条目（绝不
   /// leave/forget）。canonical 查询由调用方注入（业务 API 权威目录），
   /// [businessUserIdOf] 负责把 m.direct 键（matrixId）转换为业务 userId；

@@ -17,6 +17,7 @@ final class MediaOutboxRecoveryService extends ChangeNotifier {
       {required this.store,
       required this.isCurrentOwner,
       required this.authorize,
+      this.canDispatch,
       required this.send,
       DateTime Function()? now,
       this.failureReason,
@@ -26,6 +27,9 @@ final class MediaOutboxRecoveryService extends ChangeNotifier {
   }
   final SqliteMediaOutboxStore store;
   final bool Function() isCurrentOwner;
+  // Local admission can precede business verification and SDK attachment.
+  final bool Function()? canDispatch;
+  bool get _transportReady => canDispatch?.call() ?? true;
   final Future<bool> Function(MediaOutboxTask task) authorize;
   final MediaOutboxSender send;
   final DateTime Function() _now;
@@ -203,7 +207,7 @@ final class MediaOutboxRecoveryService extends ChangeNotifier {
   Future<String> dispatch(MediaOutboxTask task,
       {bool userRetry = false, MediaOutboxSender? senderOverride}) {
     final key = (store.owner.scope, task.txid);
-    if (task.ownerScope != key.$1 || !active) {
+    if (task.ownerScope != key.$1 || !active || !_transportReady) {
       return Future.error(const MediaOutboxException('owner-unavailable'));
     }
     final pending = _flights[key];
@@ -246,6 +250,7 @@ final class MediaOutboxRecoveryService extends ChangeNotifier {
       _ensureActive();
     }
     try {
+      if (!_transportReady) throw const MediaOutboxException('owner-unavailable');
       if (!await authorize(task)) {
         throw const MediaOutboxException('permission-denied');
       }
@@ -328,6 +333,7 @@ final class MediaOutboxRecoveryService extends ChangeNotifier {
   /// This lock covers only discovery/admission. A real hanging transport is
   /// still held by _flights/_roomSlots but never suppresses later scans.
   Future<void> recover({bool waitForSettlement = false}) async {
+    if (!_transportReady) return;
     await (_recovery ??= _recover().whenComplete(() => _recovery = null));
     if (waitForSettlement) {
       // Explicit diagnostic/test wait; production resume/timers use the default.
@@ -471,8 +477,10 @@ final class MediaOutboxRecoveryService extends ChangeNotifier {
 
   @override
   void dispose() {
-    suspend();
+    // Teardown may run during Flutter's locked tree finalization. Unlike a
+    // live suspension, disposal must not rebuild orphaned room listeners.
     _disposed = true;
+    suspend();
     store.changes.removeListener(_changed);
     super.dispose();
   }

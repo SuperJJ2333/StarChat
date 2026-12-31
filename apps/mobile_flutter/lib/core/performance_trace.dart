@@ -130,6 +130,14 @@ final class PerformanceTraceRecorder {
   int get pendingFrameAttributionCount => _pendingFrames.length;
   int get monotonicMs => _clockUs() ~/ 1000;
 
+  /// Only use a recent authenticated response from this diagnostics session.
+  DateTime? get calibratedServerUtc {
+    _syncAnchorSession();
+    final now = monotonicMs;
+    final window = _timeAnchor.window(now, now);
+    return window == null ? null : DateTime.tryParse(window.endedAtUtc);
+  }
+
   void _syncAnchorSession() {
     final generation = _sessionGeneration?.call();
     if (generation != _anchorSessionGeneration) {

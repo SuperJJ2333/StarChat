@@ -7,6 +7,8 @@ import 'package:flutter/widgets.dart';
 import '../../core/notification/badge_service.dart'
     show ConversationUnreadSnapshot, UnreadSnapshotSource;
 import '../../core/notification/notification_coordinator.dart';
+import '../../core/chat_diagnostics.dart';
+import '../../core/delivery_delay.dart';
 import '../../core/notification/notification_diagnostics.dart';
 import '../../core/notification/notification_event.dart';
 import '../contacts/user_display_name_resolver.dart';
@@ -171,6 +173,7 @@ final class MatrixNotificationEventSource implements NotificationEventSource {
     if (joins == null || joins.isEmpty) return;
 
     final cutoff = now().subtract(_staleWindow);
+    final delay = DeliveryDelay();
     var notifiableRooms = 0;
     joins.forEach((roomId, update) {
       final events = update.timeline?.events;
@@ -185,12 +188,31 @@ final class MatrixNotificationEventSource implements NotificationEventSource {
             eventId: marker, updateUnreadMarker: false);
       }
       MatrixEvent? lastIncoming;
+      DateTime? oldestIncoming;
       for (final event in events) {
-        if (readState.wasViewed(roomId, event.eventId)) continue;
         if (event.senderId == currentUserId) continue;
+        // Count delayed incremental envelopes even in an open chat or when
+        // too old to notify. Ignore full snapshots, echoes and repeated cursors.
+        if ((event.type == EventTypes.Message ||
+                event.type == EventTypes.Encrypted) &&
+            (oldestIncoming == null ||
+                event.originServerTs.isBefore(oldestIncoming))) {
+          oldestIncoming = event.originServerTs;
+        }
+        if (readState.wasViewed(roomId, event.eventId)) continue;
         if (!_isNotifiableMessage(event, roomId)) continue;
         if (event.originServerTs.isBefore(cutoff)) continue;
         lastIncoming = event;
+      }
+      if (oldestIncoming != null && delay.current) {
+        final room = client.getRoomById(roomId);
+        if (room != null) {
+          delay.arrival(
+              room.isDirectChat
+                  ? ChatDiagnosticStage.matrixDirectArrival
+                  : ChatDiagnosticStage.matrixGroupArrival,
+              oldestIncoming);
+        }
       }
       final incoming = lastIncoming;
       if (incoming == null) return;

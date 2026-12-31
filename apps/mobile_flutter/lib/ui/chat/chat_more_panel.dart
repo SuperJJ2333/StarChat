@@ -3,7 +3,15 @@ import 'package:flutter/cupertino.dart';
 import '../foundation/changliao_icons.dart';
 import '../foundation/wechat_tokens.dart';
 
-enum ChatMoreAction { image, camera, voiceCall, videoCall, redPacket, transfer, file }
+enum ChatMoreAction {
+  image,
+  camera,
+  voiceCall,
+  videoCall,
+  redPacket,
+  transfer,
+  file
+}
 
 final class ChatMorePanel extends StatelessWidget {
   const ChatMorePanel({
@@ -11,6 +19,7 @@ final class ChatMorePanel extends StatelessWidget {
     required this.onSelected,
     this.onCameraLongPress,
     this.showTransfer = true,
+    this.photosOnly = false,
     this.onTools,
   });
 
@@ -19,6 +28,7 @@ final class ChatMorePanel extends StatelessWidget {
   /// 「拍摄」长按：进入录像模式（短按仍为拍照）。
   final VoidCallback? onCameraLongPress;
   final bool showTransfer;
+  final bool photosOnly;
 
   /// “工具”入口回调：展开工具面板（可扩展注册接口见 ChatToolRegistry）。
   final VoidCallback? onTools;
@@ -44,7 +54,15 @@ final class ChatMorePanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final items = showTransfer ? _items : _adjustedItems;
+    final items = photosOnly
+        ? _items
+            .where((item) =>
+                item.$1 == ChatMoreAction.image ||
+                item.$1 == ChatMoreAction.camera)
+            .toList(growable: false)
+        : showTransfer
+            ? _items
+            : _adjustedItems;
     return SizedBox(
       key: const Key('chat-more-panel'),
       height: 232,
@@ -59,7 +77,7 @@ final class ChatMorePanel extends StatelessWidget {
           crossAxisSpacing: WeChatSpacing.md,
           mainAxisExtent: 82,
         ),
-        itemCount: items.length + 1,
+        itemCount: items.length + (photosOnly ? 0 : 1),
         itemBuilder: (context, index) {
           // 末位固定为“工具”入口：展开可扩展的工具面板。
           if (index == items.length) {

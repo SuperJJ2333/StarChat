@@ -11,6 +11,7 @@ import 'package:uuid/uuid.dart';
 import 'business_api_error.dart';
 import 'business_api_performance_client.dart';
 import 'chat_diagnostics.dart';
+import 'delivery_delay.dart';
 import 'network_diagnostics.dart';
 import 'performance_trace.dart';
 import 'business_auth_contracts.dart';
@@ -1750,8 +1751,10 @@ final class BusinessApiClient
     String? remark,
     List<String> tags = const [],
     String momentsPermission = 'DEFAULT',
-  }) =>
-      postJson(
+  }) async {
+    final delay = DeliveryDelay();
+    try {
+      return await postJson(
           '/friends/requests',
           {
             'target_user_id': userId,
@@ -1761,6 +1764,11 @@ final class BusinessApiClient
             'moments_permission': momentsPermission,
           },
           idempotencyKey: newIdempotencyKey());
+    } finally {
+      delay.elapsed(ChatDiagnosticStage.friendRequestSubmit);
+    }
+  }
+
   Future<Map<String, dynamic>> acceptFriendRequest(String id) => postJson(
         '/friends/requests/$id/accept',
         {},

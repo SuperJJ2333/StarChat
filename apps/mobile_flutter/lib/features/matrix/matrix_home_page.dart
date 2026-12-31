@@ -26,6 +26,7 @@ import 'matrix_e2ee_client.dart';
 import 'matrix_home_snapshot_refresh_coordinator.dart';
 import 'matrix_user_avatar.dart';
 import 'conversation_avatar_identity.dart';
+import 'direct_peer_confirmation.dart';
 import 'profile_repository.dart';
 import 'conversation_preferences.dart';
 import 'conversation_read_state.dart';
@@ -401,6 +402,19 @@ class _MatrixHomePageState extends State<MatrixHomePage>
   var _snapshotOwnerEpoch = 0;
   int _unresolvedRoomCount = 0;
   Object? _directRecoveryJob;
+
+  /// A trigger arrived while a recovery job was in flight; run one more pass
+  /// after that job settles instead of dropping it (queued at most once;
+  /// without forceDirectory so the directory convergence cadence is
+  /// unchanged).
+  bool _directRecoveryRerunQueued = false;
+
+  /// Bounded authoritative confirmation of unknown direct inviters
+  /// (server-created friendships have no client accept step).
+  final Map<String, DateTime> _directInviterCheckedAt = {};
+  final List<DateTime> _directInviterLookupWindow = <DateTime>[];
+  MatrixSdkE2eeClient? _directInviterOwner;
+  BusinessApiClient? _directInviterApi;
   DateTime? _directoryRefreshAfter;
   Timer? _identityRecoveryRetry;
   int _identityRecoveryAttempt = 0;
@@ -514,12 +528,75 @@ class _MatrixHomePageState extends State<MatrixHomePage>
     } catch (_) {/* Retry after the next sync. */}
   }
 
+  /// Server-created friendships (the auto-added support agent) have no client
+  /// accept step, so an inviter may be missing from the local friend
+  /// directory. Confirm unknown inviters against the authoritative business
+  /// relationship — bounded to 5 confirmations per run, one query per inviter
+  /// per minute and 10 queries per minute (the lookup endpoint is
+  /// rate-limited to 30 per user per 60s). Returns how many inviters were
+  /// confirmed as friends (written into the identity cache) this run.
+  Future<int> _confirmUnknownDirectInviters(
+    MatrixSdkE2eeClient matrix,
+    BusinessApiClient api,
+    ProfileRepository identities,
+    bool Function() current,
+  ) async {
+    if (!identical(_directInviterOwner, matrix) ||
+        !identical(_directInviterApi, api)) {
+      _directInviterOwner = matrix;
+      _directInviterApi = api;
+      _directInviterCheckedAt.clear();
+      _directInviterLookupWindow.clear();
+    }
+    List<String> inviters;
+    try {
+      inviters = await matrix.conversations.pendingDirectInvitationPeers();
+    } catch (_) {
+      // Invitation discovery stays best-effort; autoJoin already ran above.
+      return 0;
+    }
+    if (!current()) return 0;
+    final now = DateTime.now();
+    _directInviterLookupWindow.removeWhere(
+        (at) => now.difference(at) > const Duration(seconds: 60));
+    var queries = 0;
+    var confirmed = 0;
+    for (final inviter in inviters) {
+      if (identities.contactsByMatrixId.containsKey(inviter)) continue;
+      if (blockedContacts.isMatrixIdBlocked(inviter)) continue;
+      final last = _directInviterCheckedAt[inviter];
+      if (last != null && now.difference(last) < const Duration(seconds: 60)) {
+        continue;
+      }
+      if (queries >= 5 || _directInviterLookupWindow.length >= 10) break;
+      _directInviterCheckedAt[inviter] = now;
+      _directInviterLookupWindow.add(now);
+      queries++;
+      try {
+        final outcome = await confirmDirectPeer(
+          cache: identities,
+          matrixUserId: inviter,
+          lookup: api.lookupUserByMatrixId,
+          isBlocked: blockedContacts.isBlocked,
+        );
+        if (!current()) return confirmed;
+        if (outcome == DirectPeerConfirmation.friend) confirmed++;
+      } catch (_) {
+        // Transient lookup failure: the next run retries within the bounds.
+      }
+    }
+    return confirmed;
+  }
+
   Future<void> _processPendingDirectInvites(
       {bool forceDirectory = false}) async {
     if (!mounted ||
         widget.previewOnly ||
         !_canRecoverIdentity ||
         _directRecoveryJob != null) {
+      if (mounted && _directRecoveryJob != null) {
+        _directRecoveryRerunQueued = true;
+      }
       return;
     }
     final matrix = widget.matrix;
@@ -539,15 +616,27 @@ class _MatrixHomePageState extends State<MatrixHomePage>
     try {
       await identities.preload();
       if (!current()) return;
-      final joined = await matrix.conversations.autoJoinDirectInvites(
-          identities.contactsByMatrixId.keys.toSet(), _directJoinInFlight,
-          isCurrentFriend: (peer) {
-        final contact = identities.contactsByMatrixId[peer];
-        return current() &&
-            contact != null &&
-            !blockedContacts.isBlocked(contact.userId);
-      });
+      Future<Set<String>> joinKnownFriends() =>
+          matrix.conversations.autoJoinDirectInvites(
+              identities.contactsByMatrixId.keys.toSet(), _directJoinInFlight,
+              isCurrentFriend: (peer) {
+            final contact = identities.contactsByMatrixId[peer];
+            return current() &&
+                contact != null &&
+                !blockedContacts.isBlocked(contact.userId);
+          });
+      // Join known friends first: the original admission path must never wait
+      // behind the bounded authoritative confirmations below.
+      final joined = <String>{}..addAll(await joinKnownFriends());
       if (!current()) return;
+      final confirmed = await _confirmUnknownDirectInviters(
+          matrix, api, identities, current);
+      if (!current()) return;
+      if (confirmed > 0) {
+        // Newly confirmed server-created friendships join in the same pass.
+        joined.addAll(await joinKnownFriends());
+        if (!current()) return;
+      }
       final now = DateTime.now();
       if (!forceDirectory &&
           joined.isEmpty &&
@@ -601,6 +690,12 @@ class _MatrixHomePageState extends State<MatrixHomePage>
       if (mounted && identical(_directRecoveryJob, job)) {
         _directRecoveryJob = null;
         _scheduleIdentityRecovery();
+        if (_directRecoveryRerunQueued) {
+          _directRecoveryRerunQueued = false;
+          // Re-evaluate pending invitations without forcing directory
+          // convergence: the queued rerun must keep the existing cadence.
+          unawaited(_processPendingDirectInvites());
+        }
       }
     }
   }
@@ -1084,6 +1179,9 @@ class _MatrixHomePageState extends State<MatrixHomePage>
     if (ownerChanged || identityChanged) {
       _snapshotOwnerEpoch++;
       _directRecoveryJob = null;
+      _directRecoveryRerunQueued = false;
+      _directInviterCheckedAt.clear();
+      _directInviterLookupWindow.clear();
       _directoryRefreshAfter = null;
       _roomProjectionCache.clear();
       _conversationRows.clear();

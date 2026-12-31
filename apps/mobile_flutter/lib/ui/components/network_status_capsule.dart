@@ -50,6 +50,25 @@ final class NetworkStatusCapsule extends StatelessWidget {
   }
 }
 
+/// Keep one notice owner while session recovery and Matrix sync overlap.
+/// This wrapper stays mounted across verification to preserve local routes.
+final class SessionNetworkScope extends InheritedWidget {
+  const SessionNetworkScope({
+    super.key,
+    required this.sessionOffline,
+    required this.cachedShell,
+    required super.child,
+  });
+
+  final bool sessionOffline;
+  final bool cachedShell;
+
+  @override
+  bool updateShouldNotify(SessionNetworkScope oldWidget) =>
+      sessionOffline != oldWidget.sessionOffline ||
+      cachedShell != oldWidget.cachedShell;
+}
+
 final class WeChatNetworkStatusCapsule extends StatelessWidget {
   WeChatNetworkStatusCapsule(
       {super.key, AppConnectionStatusHub? hub, this.showConnecting = true})
@@ -64,6 +83,13 @@ final class WeChatNetworkStatusCapsule extends StatelessWidget {
       ValueListenableBuilder<AppConnectionStatus>(
           valueListenable: hub.status,
           builder: (context, status, _) {
+            final session = context
+                .dependOnInheritedWidgetOfExactType<SessionNetworkScope>();
+            if (session?.sessionOffline == true ||
+                (session?.cachedShell == true &&
+                    status == AppConnectionStatus.loadingAccount)) {
+              return const SizedBox.shrink();
+            }
             final label = switch (status) {
               AppConnectionStatus.loadingAccount => '正在加载账号数据',
               AppConnectionStatus.offline => '网络不可用，联网后自动重试',

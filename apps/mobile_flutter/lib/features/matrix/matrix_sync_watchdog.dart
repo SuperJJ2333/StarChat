@@ -101,13 +101,14 @@ final class MatrixSyncWatchdog {
   MatrixSyncWatchdog({
     required this.target,
     DateTime Function()? clock,
-    this.interval = const Duration(minutes: 1),
-    this.softStallThreshold = const Duration(minutes: 2, seconds: 30),
-    this.hardStallThreshold = const Duration(minutes: 5),
+    this.interval = const Duration(seconds: 5),
+    this.softStallThreshold = const Duration(seconds: 45),
+    this.hardStallThreshold = const Duration(seconds: 65),
     this.oneShotTimeout = const Duration(seconds: 45),
     MatrixTransportMonitor? transport,
     MatrixSyncPhaseMetrics? syncPhaseMetrics,
     this.onRecoveryDiagnostic,
+    this.onTransportSwitch,
   })  : assert(oneShotTimeout > Duration.zero),
         _clock = clock ?? DateTime.now,
         _transport = transport,
@@ -115,9 +116,10 @@ final class MatrixSyncWatchdog {
 
   final SyncWatchdogTarget target;
   final MatrixSyncRecoveryDiagnostic? onRecoveryDiagnostic;
+  final void Function()? onTransportSwitch;
   final Duration interval;
 
-  /// 无心跳判定为软停跳的阈值（健康长轮询 40s 一跳，2.5min 足够宽容）。
+  /// Leave room for the normal 30s long poll plus the SDK's 10s allowance.
   @visibleForTesting
   final Duration softStallThreshold;
 
@@ -146,12 +148,19 @@ final class MatrixSyncWatchdog {
   Future<void>? _softKicking;
   Timer? _abortDiagnosticTimer;
   bool _transportOffline = false;
+  bool _kickedForStall = false;
+  bool _waitingForResponse = false;
+  bool _retryingAfterError = false;
+  DateTime? _failureStart;
+  DateTime? _lastRestart;
+  int _consecutiveFailures = 0;
   late final MatrixSyncRecoveryController? _recoveryController =
       _transport == null
           ? null
           : MatrixSyncRecoveryController(
               transport: _transport,
               onCandidate: _recoverFromTransport,
+              onTransportSwitch: onTransportSwitch,
               onOffline: () => _setStatus(MatrixConnectionStatus.offline),
               onTransportStateChanged: (online) {
                 _transportOffline = !online;
@@ -213,6 +222,8 @@ final class MatrixSyncWatchdog {
         return;
       }
       _processingSyncResponse = update.status == SyncStatus.processing;
+      _waitingForResponse = update.status == SyncStatus.waitingForResponse;
+      _retryingAfterError = update.status == SyncStatus.error;
       // waitingForResponse 每轮长轮询必发，是最可靠的心跳；
       // finished/processing 视为额外进展。error 不算心跳——持续报错
       // 的循环同样需要被强制重建。
@@ -220,12 +231,19 @@ final class MatrixSyncWatchdog {
           update.status == SyncStatus.processing ||
           update.status == SyncStatus.finished) {
         _lastProgress = _clock();
+        _kickedForStall = false;
       }
       if (update.status == SyncStatus.error) {
+        if (!_transportOffline) {
+          _failureStart ??= _clock();
+          _consecutiveFailures++;
+        }
         if (_syncErrorCount < _maxDiagnosticCount) _syncErrorCount++;
         _syncPhaseMetrics.metrics.increment(PerformanceCounter.syncErrors);
       }
       if (update.status == SyncStatus.finished && !_transportOffline) {
+        _consecutiveFailures = 0;
+        _failureStart = null;
         if (_hasConnected &&
             connectionStatus.value != MatrixConnectionStatus.connected) {
           if (_reconnectCount < _maxDiagnosticCount) _reconnectCount++;
@@ -252,6 +270,12 @@ final class MatrixSyncWatchdog {
               errors: _syncErrorCount,
               reconnects: _reconnectCount,
               lastHealthyAge: lastHealthySyncAge));
+      // The SDK can start the next wait before our periodic check runs.
+      if (_retryingAfterError &&
+          _consecutiveFailures >= 3 &&
+          !_transportOffline) {
+        unawaited(tick());
+      }
     });
     _timer = Timer.periodic(interval, (_) => tick());
     _recoveryController?.start();
@@ -302,12 +326,43 @@ final class MatrixSyncWatchdog {
   @visibleForTesting
   Future<void> tick() async {
     if (_disposed) return;
-    if (_transportOffline) return;
+    if (_transportOffline) {
+      await _recoveryController?.recheckOffline();
+      return;
+    }
     if (_restarting != null) return;
-    final idle = _clock().difference(_lastProgress);
+    final now = _clock();
+    final idle = now.difference(_lastProgress);
+    final failureStart = _failureStart;
+    // Repeated SDK retries keep emitting waitingForResponse. Only a successful
+    // cycle clears the failure streak. Don't interrupt actual batch processing.
+    if (_consecutiveFailures >= 3 &&
+        failureStart != null &&
+        _retryingAfterError &&
+        now.difference(failureStart) >= const Duration(seconds: 15) &&
+        (_lastRestart == null ||
+            now.difference(_lastRestart!) >= const Duration(seconds: 60))) {
+      _reportRecovery(MatrixSyncRecoveryAction.hardRestart,
+          MatrixSyncRecoverySignal.stalled, now.difference(failureStart));
+      _setStatus(MatrixConnectionStatus.connecting);
+      await _restartLoop();
+      return;
+    }
+    // An initial full snapshot can legitimately wait up to 120s. Keep the
+    // previous tolerance for local processing, which may own an SDK transaction.
+    if (_processingSyncResponse &&
+        idle <= const Duration(minutes: 2, seconds: 30)) {
+      return;
+    }
     if (idle <= softStallThreshold) return;
-    if (idle <= hardStallThreshold) {
-      if (_softKicking != null) return;
+    if (idle <= hardStallThreshold ||
+        (!_hasConnected &&
+            _waitingForResponse &&
+            _syncErrorCount == 0 &&
+            idle <= const Duration(seconds: 125)) ||
+        (_processingSyncResponse && idle <= const Duration(minutes: 5))) {
+      if (_softKicking != null || _kickedForStall) return;
+      _kickedForStall = true;
       _reportRecovery(MatrixSyncRecoveryAction.softKick,
           MatrixSyncRecoverySignal.stalled, idle);
       _logDiagnostic('sync stalled ${idle.inSeconds}s, kicking oneShotSync');
@@ -318,13 +373,18 @@ final class MatrixSyncWatchdog {
         'sync stalled ${idle.inSeconds}s, queuing serialized loop restart');
     _reportRecovery(MatrixSyncRecoveryAction.hardRestart,
         MatrixSyncRecoverySignal.stalled, idle);
-    _lastProgress = _clock(); // 重置阈值，避免连环重启。
+    _setStatus(MatrixConnectionStatus.connecting);
     unawaited(_restartLoop());
   }
 
   Future<void> _restartLoop() {
     final existing = _restarting;
     if (existing != null) return existing;
+    _lastProgress = _clock();
+    _lastRestart = _lastProgress;
+    _kickedForStall = false;
+    _failureStart = null;
+    _consecutiveFailures = 0;
     _hardRestartCount++;
     _syncPhaseMetrics.metrics.increment(PerformanceCounter.syncHardRestarts);
     late final Future<void> restart;

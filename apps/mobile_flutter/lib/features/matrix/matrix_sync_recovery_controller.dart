@@ -50,11 +50,16 @@ final class MatrixSyncRecoveryController {
     required this.onCandidate,
     required this.onOffline,
     this.onTransportStateChanged,
+    this.onTransportSwitch,
   });
   final MatrixTransportMonitor transport;
   final Future<void> Function(bool forceRestart) onCandidate;
   final void Function() onOffline;
   final void Function(bool online)? onTransportStateChanged;
+  final void Function()? onTransportSwitch;
+  Timer? _probeTimeout;
+  Completer<Set<MatrixTransport>?>? _probe;
+  bool _forceProbe = false;
   StreamSubscription<Set<MatrixTransport>>? _subscription;
   Set<MatrixTransport>? _last;
   Future<void>? _softDispatching;
@@ -78,18 +83,51 @@ final class MatrixSyncRecoveryController {
   /// must not re-enable retry while an SDK abort/replacement is still pending.
   Future<void> retry() => _check(forceRestart: true);
 
+  /// Some mobile platforms omit the online edge while the app is suspended.
+  Future<void> recheckOffline() async {
+    if (!_disposed && _probe == null && _last?.isEmpty == true) {
+      await _check(forceRestart: false);
+    }
+  }
+
   Future<void> _check({required bool forceRestart}) async {
+    if (_disposed) return;
+    _cancelProbe();
     final revision = ++_revision;
-    try {
-      final value = await transport.check();
-      if (_disposed || revision != _revision) return;
+    final probe = _probe = Completer<Set<MatrixTransport>?>();
+    _forceProbe = forceRestart;
+    void finish(Set<MatrixTransport>? value) {
+      if (!probe.isCompleted) probe.complete(value);
+    }
+
+    _probeTimeout = Timer(const Duration(seconds: 2), () => finish(null));
+    unawaited(Future.sync(transport.check)
+        .then<void>(finish, onError: (Object _) => finish(null)));
+    final value = await probe.future;
+    if (_disposed || revision != _revision) return;
+    _cancelProbe();
+    if (value != null) {
       await _onTransport(value, forceRestart: forceRestart);
-    } catch (_) {}
+    } else if (forceRestart && _last?.isEmpty != true) {
+      // On startup the SDK already owns the initial sync. Only an explicit
+      // resume/retry should recover without a fresh transport observation.
+      await _dispatch(true);
+    }
+  }
+
+  void _cancelProbe() {
+    _probeTimeout?.cancel();
+    _probeTimeout = null;
+    if (_probe?.isCompleted == false) _probe!.complete(null);
+    _probe = null;
+    _forceProbe = false;
   }
 
   void _onChange(Set<MatrixTransport> value) {
     _revision++;
-    unawaited(_onTransport(value, forceRestart: false));
+    final force = _forceProbe;
+    _cancelProbe();
+    unawaited(_onTransport(value, forceRestart: force));
   }
 
   Future<void> _onTransport(Set<MatrixTransport> value,
@@ -105,6 +143,7 @@ final class MatrixSyncRecoveryController {
     }
     final changed = previous != null && !setEquals(previous, value);
     final resumedTransport = previous?.isEmpty ?? false;
+    if (changed && !resumedTransport) onTransportSwitch?.call();
     if (previous == null || resumedTransport || forceRestart || changed) {
       return _dispatch(forceRestart || resumedTransport || changed);
     }
@@ -154,6 +193,7 @@ final class MatrixSyncRecoveryController {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _cancelProbe();
     unawaited(_subscription?.cancel());
     _subscription = null;
   }

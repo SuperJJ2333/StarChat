@@ -19,6 +19,7 @@ import 'nudge_rate_limiter.dart';
 // 会话聊天页（RoomPage）：私聊与群聊共用的消息时间线与交互。
 // 自 matrix_home_page.dart 拆分（巨石文件治理）。
 import 'dart:async';
+import 'package:uuid/uuid.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
@@ -30,6 +31,7 @@ import 'package:matrix/matrix.dart'
         SyncStatusUpdate;
 
 import 'room_draft_store.dart';
+import 'direct_peer_confirmation.dart';
 import 'media_load_scheduler.dart';
 import 'media_memory_budget.dart';
 
@@ -278,6 +280,7 @@ class RoomPage extends StatefulWidget {
     required this.roomLease,
     this.preparedEntry,
     this.pendingOutbox,
+    this.pendingMediaOutbox,
     this.pendingIdentityCache,
     this.mediaSenderFactory,
     this.initialContact,
@@ -365,6 +368,7 @@ class RoomPage extends StatefulWidget {
   /// 持久化出站消息管理器；为空时回退 [PersistentOutboxManager.shared]。
   final PersistentOutboxManager? outbox;
   final Future<PersistentOutboxManager?>? pendingOutbox;
+  final Future<MediaOutboxRecoveryService?> Function()? pendingMediaOutbox;
 
   @override
   State<RoomPage> createState() => _RoomPageState();
@@ -667,8 +671,11 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     }
   }
 
+  bool _refreshRelationshipOnResume = false;
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) _refreshRelationshipOnResume = true;
     if (state != AppLifecycleState.resumed) {
       _keyboardProbe?.pause();
       _readReceiptDebounce?.cancel();
@@ -677,6 +684,31 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
       _keyboardProbe?.resume();
       _syncReadReceiptWhileViewing();
       if (_readReceiptDirty) _scheduleReadReceipt(Duration.zero);
+      final cache = _identityCache;
+      final directId = _directInteractionPeerId;
+      // Admin policy changes have no local friend-request callback. Refresh
+      // both positive and negative cached decisions after a background stay.
+      final refreshRelationship = _refreshRelationshipOnResume;
+      _refreshRelationshipOnResume = false;
+      if (refreshRelationship &&
+          directId != null &&
+          _roomOwnerActive() &&
+          _canDispatch &&
+          !blockedContacts.isMatrixIdBlocked(directId) &&
+          (cache.contactsByMatrixId.containsKey(directId) ||
+              _isDefinitiveNotFriend(cache, directId))) {
+        unawaited(cache.refreshContactsQuietly(minInterval: Duration.zero));
+      }
+      if (directId != null &&
+          !cache.contactsByMatrixId.containsKey(directId) &&
+          !blockedContacts.isMatrixIdBlocked(directId) &&
+          !_isDefinitiveNotFriend(cache, directId)) {
+        // A background directory refresh or authoritative confirm may have
+        // failed while hidden; resume re-arms the attempt immediately.
+        _identityRetryTimer?.cancel();
+        _identityRetryTimer = null;
+        _startLiveRoomWork();
+      }
       if (_performanceLocalReady) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted && ModalRoute.of(context)?.isCurrent == true) {
@@ -1089,6 +1121,8 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
 
   /// Offline First：本房间的持久化出站队列（可注入；组合根写入 shared）。
   PersistentOutboxManager? _readyOutbox;
+  bool _queueOpenFailed = false;
+  static const _queueOpenError = '本机发送队列无法读取，请重启应用重试';
   bool get _queueReady => widget.pendingOutbox == null || _readyOutbox != null;
   bool get _textQueueReady =>
       _roomOwnerActive() &&
@@ -1099,15 +1133,20 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
   bool _persistingText = false;
   (String, String)? _retryTextWrite;
   final _earlyTextRows = <String, OutboxMessage>{};
-  bool get _canAdmitText =>
-      _textQueueReady &&
-      !_persistingText &&
+  final _earlyPhotos = <String, RoomMessageViewModel>{};
+  final _earlyPhotoTasks = <String, MediaOutboxTask>{};
+  bool get _canQueueContent =>
+      _roomOwnerActive() &&
       !widget.readOnly &&
+      !roomInfo.directIdentityConflict &&
+      !blockedContacts.isMatrixIdBlocked(_directInteractionPeerId) &&
       widget.roomLease.canQueueLocalText &&
       InteractionPermission.resolve(
         isFriend: _peerIsFriend(),
         isBlocked: blockedContacts.isBlocked(_peerUserId()),
       ).canSendMessage();
+  bool get _canTapSend =>
+      !_persistingText && (_textQueueReady || !_queueReady) && _canQueueContent;
   PersistentOutboxManager? get _outbox =>
       _readyOutbox ??
       (widget.pendingOutbox != null
@@ -1151,10 +1190,21 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
             identical(widget.roomLease, lease) &&
             identical(MediaOutboxRecoveryService.shared, service))
       ..addListener(_mediaTimelineChanged);
+    // These may already be acknowledged and therefore absent from pending().
+    // Seed the first reload so it also reconciles their terminal state by ID.
+    if (_earlyPhotoTasks.isNotEmpty) {
+      _mediaTimeline!.tasks = {
+        for (final task in _earlyPhotoTasks.values)
+          if (task.ownerScope == service.store.owner.scope &&
+              task.roomId == roomInfo.id)
+            task.txid: task,
+      };
+      _earlyPhotoTasks.clear();
+    }
   }
 
   void _mediaTimelineChanged() {
-    if (!mounted || _disposing) return;
+    if (!_roomOwnerActive() || _mediaTimeline?.current != true) return;
     _timelineRevision.value++;
     if (_mediaTimeline?.error != null) {
       _showMediaMessage('附件记录暂不可读取，请稍后重试');
@@ -1231,18 +1281,27 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
       setState(() {});
     }
 
+    void reportOpenFailure() {
+      if (!_roomOwnerActive()) return;
+      _queueOpenFailed = true;
+      _showMediaMessage(_queueOpenError);
+    }
+
     final pending = widget.pendingOutbox;
     if (pending == null) {
       attach(_outbox);
     } else {
       unawaited(pending.then((manager) {
-        if (manager == null && _roomOwnerActive()) {
-          _showMediaMessage('本机发送队列无法读取，请重新进入会话重试');
+        if (manager == null ||
+            !identical(manager, PersistentOutboxManager.shared) ||
+            manager.isDisposed ||
+            manager.accountId != account) {
+          reportOpenFailure();
           return;
         }
-        if (identical(manager, PersistentOutboxManager.shared)) attach(manager);
+        attach(manager);
       }).catchError((Object _) {
-        if (_roomOwnerActive()) _showMediaMessage('本机发送队列无法读取，请稍后重试');
+        reportOpenFailure();
       }));
     }
   }
@@ -1698,7 +1757,28 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
       !roomInfo.directIdentityConflict;
 
   bool _liveRoomWorkStarted = false;
+  // In-flight dedupe only: one identity attempt runs at a time. After an
+  // attempt leaves the peer still missing, a bounded backoff timer owns the
+  // next schedule, so repeated _startLiveRoomWork calls never burst the
+  // rate-limited authoritative lookup endpoint.
   (ProfileRepository, String?)? _identityLookup;
+  Timer? _identityRetryTimer;
+  int _identityRetryAttempt = 0;
+  ProfileRepository? _definitiveNotFriendCache;
+  String? _definitiveNotFriendPeer;
+
+  bool _isDefinitiveNotFriend(ProfileRepository cache, String directId) =>
+      identical(_definitiveNotFriendCache, cache) &&
+      _definitiveNotFriendPeer == directId;
+
+  // A blocked peer never receives an authoritative verdict, so once its
+  // directory refresh has settled without admission, further attempts are
+  // pointless churn. Cleared when the peer is unblocked again.
+  ProfileRepository? _settledBlockedCache;
+  String? _settledBlockedPeer;
+
+  bool _isSettledBlocked(ProfileRepository cache, String directId) =>
+      identical(_settledBlockedCache, cache) && _settledBlockedPeer == directId;
 
   void _startLiveRoomWork() {
     if (!_canDispatch || !_roomOwnerActive()) return;
@@ -1708,11 +1788,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     // loading. An already loaded peer needs no early business request.
     if (controller != null ||
         directId != null && !cache.contactsByMatrixId.containsKey(directId)) {
-      final lookup = (cache, directId);
-      if (_identityLookup != lookup) {
-        _identityLookup = lookup;
-        unawaited(_loadIdentities(cache, directId));
-      }
+      _scheduleIdentityWork(cache, directId);
     }
     if (_liveRoomWorkStarted || controller == null) return;
     _liveRoomWorkStarted = true;
@@ -1726,6 +1802,70 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     unawaited(_trackMatrixOperation(_loadReminderService()));
   }
 
+  /// Directory refresh → authoritative confirm → bounded retry. The retry
+  /// gives up only on a definitive non-friend verdict; transient failures
+  /// back off [3s, 10s, 30s, 60s] and then once per minute.
+  void _scheduleIdentityWork(ProfileRepository cache, String? directId) {
+    if (directId == null || _identityLookup != null) return;
+    if (!cache.contactsByMatrixId.containsKey(directId)) {
+      if (_isDefinitiveNotFriend(cache, directId)) return;
+      if (_isSettledBlocked(cache, directId)) {
+        if (blockedContacts.isMatrixIdBlocked(directId)) return;
+        // The peer was unblocked: re-admit through the authoritative confirm.
+        _settledBlockedCache = null;
+        _settledBlockedPeer = null;
+      }
+      if (_identityRetryTimer != null) return;
+    }
+    _identityLookup = (cache, directId);
+    _identityRetryTimer?.cancel();
+    _identityRetryTimer = null;
+    unawaited(_loadIdentities(cache, directId));
+  }
+
+  void _settleIdentityAttempt(ProfileRepository cache, String? directId) {
+    if (!mounted || _disposing) return;
+    // A blocked peer never gets a definitive verdict (the authoritative
+    // confirm is skipped on purpose), so retries would be pointless churn.
+    if (directId != null && blockedContacts.isMatrixIdBlocked(directId)) {
+      _settledBlockedCache = cache;
+      _settledBlockedPeer = directId;
+      return;
+    }
+    if (directId != null &&
+        (cache.contactsByMatrixId.containsKey(directId) ||
+            _isDefinitiveNotFriend(cache, directId))) {
+      _identityRetryAttempt = 0;
+      return;
+    }
+    if (directId == null) return;
+    if (!_canDispatch || !_roomOwnerActive()) return;
+    if (!identical(cache, _identityCache) ||
+        directId != _directInteractionPeerId) {
+      // The interaction peer changed mid-flight; run the pending peer next
+      // (it has had no attempt of its own yet).
+      _scheduleIdentityWork(_identityCache, _directInteractionPeerId);
+      return;
+    }
+    _identityRetryAttempt++;
+    const delays = [3, 10, 30, 60];
+    final seconds =
+        delays[(_identityRetryAttempt - 1).clamp(0, delays.length - 1)];
+    _identityRetryTimer?.cancel();
+    _identityRetryTimer = Timer(Duration(seconds: seconds), () {
+      _identityRetryTimer = null;
+      if (!mounted ||
+          _disposing ||
+          !_canDispatch ||
+          !_roomOwnerActive() ||
+          !identical(cache, _identityCache) ||
+          directId != _directInteractionPeerId) {
+        return;
+      }
+      _scheduleIdentityWork(cache, directId);
+    });
+  }
+
   void _dispatchReadinessChanged() {
     if (!mounted || _disposing) return;
     void applyReadiness() {
@@ -1736,6 +1876,13 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
       if (!_canDispatch) return;
       _startLiveRoomWork();
       unawaited(controller?.resumePendingDispatch());
+      final service = MediaOutboxRecoveryService.shared;
+      if (_roomOwnerActive() &&
+          service != null &&
+          service.active &&
+          service.store.owner.accountId == roomInfo.currentUserId) {
+        unawaited(service.recover().catchError((Object _) {}));
+      }
       widget.requestOutboxDrain?.call();
     }
 
@@ -1868,6 +2015,14 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
         loadedController.restoreOutboxMessage(row);
       }
       _earlyTextRows.clear();
+      for (final row in _earlyPhotos.values) {
+        loadedController.projectPreparingMedia(
+            txid: row.id, kind: row.kind, mimeType: row.mimeType!);
+        if (row.deliveryState == RoomDeliveryState.failed) {
+          loadedController.failPreparingMedia(row.id);
+        }
+      }
+      _earlyPhotos.clear();
       final revisionBeforeInitialRefresh = _timelineRevision.value;
       await loadedController.refresh();
       if (!sourceActive()) {
@@ -2044,20 +2199,45 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _loadIdentities(ProfileRepository cache, String? directId) async {
+  Future<void> _loadIdentities(
+      ProfileRepository cache, String? directId) async {
     try {
       bool current() =>
           _roomOwnerActive() &&
           _canDispatch &&
           identical(cache, _identityCache) &&
           directId == _directInteractionPeerId;
-      await cache.preload();
+      try {
+        await cache.preload();
+      } catch (_) {
+        // A failed directory load must not block the authoritative peer
+        // confirm below; the encrypted timeline stays usable meanwhile.
+      }
       if (!current()) return;
       if (directId != null && !cache.contactsByMatrixId.containsKey(directId)) {
         // The business may have auto-added this friend since the account's
-        // startup preload. Keep the composer closed until the directory agrees.
+        // startup preload: the composer unlocks once the directory or the
+        // authoritative relationship admits the peer.
         await cache.refreshContactsQuietly(minInterval: Duration.zero);
         if (!current()) return;
+        if (!cache.contactsByMatrixId.containsKey(directId) &&
+            !blockedContacts.isMatrixIdBlocked(directId)) {
+          // Server-created friendships (e.g. the auto-added support agent)
+          // have no client accept step: confirm against the authoritative
+          // relationship. This repairs the local directory projection only;
+          // sending still goes through the existing authorization gates.
+          final outcome = await confirmDirectPeer(
+            cache: cache,
+            matrixUserId: directId,
+            lookup: widget.api.lookupUserByMatrixId,
+            isBlocked: blockedContacts.isBlocked,
+          );
+          if (!current()) return;
+          if (outcome == DirectPeerConfirmation.notFriend) {
+            _definitiveNotFriendCache = cache;
+            _definitiveNotFriendPeer = directId;
+          }
+        }
       }
       final contacts = cache.contacts;
       final profile = cache.profile;
@@ -2082,6 +2262,12 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     } catch (_) {
       // The encrypted timeline remains usable when optional profile metadata
       // is temporarily unavailable. Avatar and name fallbacks stay local.
+    } finally {
+      final attempt = (cache, directId);
+      if (_identityLookup == attempt) {
+        _identityLookup = null;
+        _settleIdentityAttempt(cache, directId);
+      }
     }
   }
 
@@ -2484,9 +2670,13 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
   }
 
   Future<void> _send() async {
-    if (!_canAdmitText) return;
+    if (!_canTapSend) return;
     final text = input.text.trim();
     if (text.isEmpty) return;
+    if (_queueOpenFailed) {
+      _showMediaMessage(_queueOpenError);
+      return;
+    }
     final submittedValue = input.value;
     // R2 修复：先取得正文/回复关系/收件人的**不可变快照**，再清空输入。
     // （input.clear() 同步触发监听器→applyEdit 移除全部 token→
@@ -2494,6 +2684,22 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     final reply = replyingTo;
     final replyExcerpt = replyingTo == null ? null : _selectedReplyExcerpt;
     final mentions = mentionComposer.recipientUserIds();
+    // Capture the exact tap before SQLite opens. Do not read a later draft
+    // or reuse another account's queue if the route changes during startup.
+    if (!_queueReady) {
+      setState(() => _persistingText = true);
+      try {
+        await Future.any<void>([
+          widget.pendingOutbox!.then<void>((_) {}),
+          _disposed.future,
+        ]);
+      } catch (_) {
+        return; // _bindLocalTextOutbox reports storage failures.
+      } finally {
+        if (mounted && !_disposing) setState(() => _persistingText = false);
+      }
+      if (!_roomOwnerActive() || !_textQueueReady || !_canQueueContent) return;
+    }
     final manager = _outbox;
     if (_outboxJournal == null || manager == null) return;
     controller?.beginLocalSend();
@@ -2585,7 +2791,8 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
   /// 「拍摄」入口：拍摄成功即**自动加密发送**（不进入“查看照片”页）；
   /// 发送期间优先解码 200px 缩略图作为暂存内容先展示，提升发送体验。
   Future<void> _captureAndSendImage() async {
-    if (!await _prepareNewDirectOperation()) return;
+    final local = !_canDispatch || controller == null;
+    if (local && !_canQueueContent) return;
     final matrix = widget.roomLease;
     final targetRoomId = roomInfo.id;
     final timeline = controller;
@@ -2593,12 +2800,16 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     try {
       final captured = await service.captureToFile();
       if (captured == null ||
-          timeline == null ||
           !mounted ||
           _disposing ||
           !identical(widget.roomLease, matrix)) {
         return;
       }
+      if (local || timeline == null || !_canDispatch) {
+        await _queueColdPhoto(camera: File(captured));
+        return;
+      }
+      if (!await _prepareNewDirectOperation()) return;
       await timeline.sendText('[图片消息]',
           kind: RoomMessageKind.image,
           mimeType: 'image/jpeg',
@@ -2626,6 +2837,11 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
   }
 
   Future<void> _sendMedia({required bool image}) async {
+    if (image && widget.mediaSenderFactory == null) {
+      await _pickAndSendImages();
+      return;
+    }
+    if (!_canDispatch) return;
     if (!await _prepareNewDirectOperation()) return;
     final matrix = widget.roomLease;
     final targetRoomId = roomInfo.id;
@@ -2641,10 +2857,6 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
       } finally {
         await sender.dispose();
       }
-      return;
-    }
-    if (image) {
-      await _pickAndSendImages();
       return;
     }
     final timeline = controller;
@@ -3131,24 +3343,35 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
   /// 统一图片选择页（微信式九宫格多选）：默认发送压缩图，
   /// "原图"开关打开后逐张发送原图；逐张加密上传。
   Future<void> _pickAndSendImages() async {
-    if (!await _prepareNewDirectOperation()) return;
-    if (!mounted) return;
+    final local = !_canDispatch || controller == null;
+    if (!mounted || local && !_canQueueContent) return;
     final matrix = widget.roomLease;
     final targetRoomId = roomInfo.id;
     final timeline = controller;
     final result = await Navigator.of(context, rootNavigator: true).push(
       MotionPageRoute(
-        builder: (_) => ImagePickerPage(isGroup: isGroup),
+        builder: (_) => ImagePickerPage(
+            isGroup: isGroup, photosOnly: local, allowFlash: !local),
       ),
     ) as ({List<GalleryPhoto> photos, bool original, bool flash})?;
     if (result == null ||
         result.photos.isEmpty ||
-        timeline == null ||
         !mounted ||
         _disposing ||
         !identical(widget.roomLease, matrix)) {
       return;
     }
+    if (local || timeline == null || !_canDispatch) {
+      if (result.flash || result.photos.any((photo) => photo.isVideo)) {
+        _showMediaMessage('请在连接恢复后重新选择视频或闪照');
+        return;
+      }
+      await Future.wait([
+        for (final photo in result.photos) _queueColdPhoto(photo: photo),
+      ]);
+      return;
+    }
+    if (!await _prepareNewDirectOperation()) return;
     if (result.flash) {
       await _sendFlashPhoto(result.photos.single, timeline);
       return;
@@ -3249,8 +3472,12 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
   }
 
   String? _outgoingPreviewId(String txid) {
-    final service = _mediaTimeline?.service;
-    if (service == null || !service.active || widget.roomLease.canceled) {
+    final service =
+        _mediaTimeline?.service ?? MediaOutboxRecoveryService.shared;
+    if (service == null ||
+        !service.active ||
+        !_roomOwnerActive() ||
+        service.store.owner.accountId != roomInfo.currentUserId) {
       return null;
     }
     return 'outbox:${service.store.owner.scope}:$txid';
@@ -3333,12 +3560,87 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
   }
 
   Future<void> _outgoingMediaQueue = Future<void>.value();
-  Future<String> _sendDurableGallery(
-      String txid, GalleryPhoto photo, String targetRoomId) async {
-    final service = _requireMediaOutbox();
-    final release = service.holdForeground(txid);
+  // Cold images never use a network-dependent direct-room lookup before
+  // selection. The recovery service rechecks the peer and canonical room
+  // before any transport, even if the page has already been closed.
+  Future<void> _queueColdPhoto({GalleryPhoto? photo, File? camera}) async {
+    if (!_canQueueContent) return;
+    final txid = 'cold-photo-${const Uuid().v4()}';
+    final mime = photo?.mimeType ?? 'image/jpeg';
     try {
-      final task = await service.persistPreparedBytes(
+      final prepare = widget.pendingMediaOutbox;
+      final service =
+          prepare == null ? MediaOutboxRecoveryService.shared : await prepare();
+      if (!_canQueueContent) return;
+      if (service == null || !identical(_requireMediaOutbox(), service)) {
+        throw const MediaOutboxException('owner-unavailable');
+      }
+      _bindMediaTimeline();
+      if (photo != null) _seedSelectedMediaPreview(txid, photo);
+      final timeline = controller;
+      if (timeline != null) {
+        timeline.projectPreparingMedia(
+            txid: txid, kind: RoomMessageKind.image, mimeType: mime);
+      } else {
+        _earlyPhotos[txid] = RoomMessageViewModel(
+            id: txid,
+            transactionId: txid,
+            senderId: roomInfo.currentUserId!,
+            text: '[图片消息]',
+            kind: RoomMessageKind.image,
+            mimeType: mime,
+            isOwn: true,
+            timestamp: DateTime.now(),
+            deliveryState: RoomDeliveryState.sending);
+        _timelineRevision.value++;
+      }
+      final ready = widget.dispatchReady;
+      final release = service.holdForeground(txid);
+      late final MediaOutboxTask task;
+      try {
+        task = photo != null
+            ? await _persistGallery(service, txid, photo, roomInfo.id)
+            : await service.persistFile(
+                txid: txid,
+                roomId: roomInfo.id,
+                source: camera!,
+                mimeType: mime,
+                filename: '拍摄.jpg');
+      } finally {
+        release();
+      }
+      if (_roomOwnerActive() && controller == null) {
+        _earlyPhotoTasks[txid] = task;
+        _timelineRevision.value++;
+      }
+      // A recovery scan during persistence may have skipped the held row.
+      // An already ongoing attempt joins by txid, never a second upload.
+      if ((ready?.value ?? true) &&
+          service.active &&
+          identical(service, MediaOutboxRecoveryService.shared)) {
+        unawaited(
+            service.dispatch(task).then<void>((_) {}, onError: (Object _) {
+          // The durable task carries retry state and the failure reason.
+        }));
+      }
+    } catch (error) {
+      if (!_roomOwnerActive()) return;
+      controller?.failPreparingMedia(txid);
+      final early = _earlyPhotos[txid];
+      if (early != null) {
+        _earlyPhotos[txid] =
+            early.copyWith(deliveryState: RoomDeliveryState.failed);
+        _timelineRevision.value++;
+      }
+      _showMediaMessage(error is MediaOutboxException
+          ? error.userMessage
+          : '图片无法保存到本机，请重新选择');
+    }
+  }
+
+  Future<MediaOutboxTask> _persistGallery(MediaOutboxRecoveryService service,
+          String txid, GalleryPhoto photo, String targetRoomId) =>
+      service.persistPreparedBytes(
           txid: txid,
           roomId: targetRoomId,
           mimeType: photo.isVideo ? 'video/mp4' : photo.mimeType,
@@ -3359,6 +3661,13 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
                 }
                 return bytes;
               }));
+
+  Future<String> _sendDurableGallery(
+      String txid, GalleryPhoto photo, String targetRoomId) async {
+    final service = _requireMediaOutbox();
+    final release = service.holdForeground(txid);
+    try {
+      final task = await _persistGallery(service, txid, photo, targetRoomId);
       // The large resolver result is no longer retained by this queue closure.
       return await _enqueueMedia(() => service.dispatch(task, userRetry: true));
     } on MediaOutboxException catch (error) {
@@ -3551,7 +3860,9 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
   }
 
   void _togglePanel(ComposerPanel panel) {
-    if (!_canDispatch) return;
+    if (!_canDispatch && (panel != ComposerPanel.more || !_canQueueContent)) {
+      return;
+    }
     if (inputFocusNode.hasFocus) {
       _keyboardProbe?.request(PerformanceKeyboardDirection.hide);
     }
@@ -3782,6 +4093,11 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
   }
 
   Future<void> _handleMoreAction(ChatMoreAction action) async {
+    if (!_canDispatch &&
+        (action != ChatMoreAction.image && action != ChatMoreAction.camera ||
+            !_canQueueContent)) {
+      return;
+    }
     setState(() => composerPanel = ComposerPanel.none);
     switch (action) {
       case ChatMoreAction.image:
@@ -4425,6 +4741,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
                   !target.isRecalled &&
                   !searchResultHidden(sourceRoomId, eventId, target.timestamp);
             }
+
             try {
               await _scrollToMessage(eventId,
                   sourceRoomId: sourceRoomId,
@@ -5239,11 +5556,14 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
       return const SizedBox.shrink();
     }
     if (message.deliveryState == RoomDeliveryState.sending) {
-      return const Padding(
-          padding: EdgeInsets.only(bottom: 8),
-          child: Text('正在获取附件',
-              style:
-                  TextStyle(fontSize: 12, color: CupertinoColors.systemGrey)));
+      return Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: Text(
+              _earlyPhotoTasks.containsKey(message.stableId)
+                  ? '等待确认'
+                  : '正在获取附件',
+              style: const TextStyle(
+                  fontSize: 12, color: CupertinoColors.systemGrey)));
     }
     if (message.deliveryState != RoomDeliveryState.failed) {
       return const SizedBox.shrink();
@@ -5253,7 +5573,12 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
           onPressed: () => unawaited(_pickAndSendImages()),
           child: const Text('重新选择附件')),
       CupertinoButton(
-          onPressed: () => controller?.discardMediaProjection(message.stableId),
+          onPressed: () {
+            controller?.discardMediaProjection(message.stableId);
+            if (_earlyPhotos.remove(message.stableId) != null) {
+              _timelineRevision.value++;
+            }
+          },
           child: const Text('取消此附件')),
     ]);
   }
@@ -5274,7 +5599,8 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
         padding: const EdgeInsets.only(left: 48, right: 48, bottom: 8),
         child: Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
           Row(mainAxisAlignment: MainAxisAlignment.end, children: [
-            if (!retry) const CupertinoActivityIndicator(radius: 6),
+            if (!retry && _canDispatch)
+              const CupertinoActivityIndicator(radius: 6),
             const SizedBox(width: 5),
             Flexible(
                 child: Text(label,
@@ -5327,8 +5653,10 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
     if (message.isRecalled && message.redactedByOther) {
       return const Padding(
         padding: EdgeInsets.symmetric(vertical: 8),
-        child: Center(child: Text('管理员撤回了一条消息',
-            style: TextStyle(color: WeChatColors.textSecondary, fontSize: 13))),
+        child: Center(
+            child: Text('管理员撤回了一条消息',
+                style: TextStyle(
+                    color: WeChatColors.textSecondary, fontSize: 13))),
       );
     }
     if (message.isRecalled) {
@@ -5679,7 +6007,8 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
         isOwn: message.isOwn,
         sentAt: message.timestamp,
         serverNow: menuNow,
-        canModerate: !message.isOwn && isGroup &&
+        canModerate: !message.isOwn &&
+            isGroup &&
             widget.roomLease.leaseForEvent(message.id).canModerateMessages,
         isFlashPhoto: message.isFlashPhoto,
       ),
@@ -5871,12 +6200,18 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
         if (actor == null) return;
         final own = message.senderId == actor;
         final serverNow = own ? await sourceLease.serverNow() : null;
-        if (!mounted || sourceLease.canceled || (own && serverNow == null)) return;
+        if (!mounted || sourceLease.canceled || (own && serverNow == null)) {
+          return;
+        }
         final interaction = MessageInteractionService(
-          backend: sourceLease, roomId: sourceLease.roomId, currentUserId: actor,
+          backend: sourceLease,
+          roomId: sourceLease.roomId,
+          currentUserId: actor,
           canModerate: isGroup && sourceLease.canModerateMessages,
         );
-        final event = MessageInteractionEvent(id: message.id, senderId: message.senderId,
+        final event = MessageInteractionEvent(
+            id: message.id,
+            senderId: message.senderId,
             originServerTs: message.timestamp);
         if (!interaction.canRecall(event, serverNow)) return;
         await interaction.recall(event, serverNow: serverNow);
@@ -6229,6 +6564,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
         .whenComplete(_posterDisk.dispose)
         .catchError((Object _) {}));
     _identityCache.removeListener(_identityChanged);
+    _identityRetryTimer?.cancel();
     _nudgeToastTimer?.cancel();
     _nudgeToast?.remove();
     final playback = _voicePlayback;
@@ -6784,7 +7120,8 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
 
   List<RoomMessageViewModel> _visibleMessages() {
     final all = controller?.messages ??
-        [
+        ([
+          ..._earlyPhotos.values,
           for (final row in _earlyTextRows.values)
             RoomMessageViewModel(
                 id: row.txid,
@@ -6796,7 +7133,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
                 replyToEventId: row.replyToEventId,
                 replyExcerpt: row.replyExcerpt,
                 deliveryState: roomDeliveryStateOf(row.status)),
-        ];
+        ]..sort((a, b) => a.timestamp.compareTo(b.timestamp)));
     final messages = hiddenEvents?.visibleItems(roomInfo.id, all,
             eventId: (m) => m.id, eventTimestamp: (m) => m.timestamp) ??
         all;
@@ -7263,7 +7600,7 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
                       onMore: () => _togglePanel(ComposerPanel.more),
                       onVoice: _toggleVoice,
                       onEmoji: () => _togglePanel(ComposerPanel.emoji),
-                      onSend: !_canAdmitText ? null : () => _trackAction(_send),
+                      onSend: !_canTapSend ? null : () => _trackAction(_send),
                       onSubmitted: (_) => _send(),
                       voiceField: WeChatHoldToTalk(
                         controller: voiceRecording,
@@ -7284,10 +7621,12 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
                       groupId: chatComposerPanelGroupId,
                       onTapOutside: (_) => _dismissComposerExtensions(),
                       child: ChatMorePanel(
+                        photosOnly: !_canDispatch,
                         onSelected: (action) =>
                             _trackAction(() => _handleMoreAction(action)),
-                        onCameraLongPress: () =>
-                            _trackAction(_startVideoCapture),
+                        onCameraLongPress: _canDispatch
+                            ? () => _trackAction(_startVideoCapture)
+                            : null,
                         onTools: () => _togglePanel(ComposerPanel.tools),
                       ),
                     ),
@@ -7296,19 +7635,30 @@ class _RoomPageState extends State<RoomPage> with WidgetsBindingObserver {
                       groupId: chatComposerPanelGroupId,
                       onTapOutside: (_) => _dismissComposerExtensions(),
                       child: AccountToolsPanel(
-                        key: ValueKey((widget.api, widget.api.sessionEpoch, roomInfo.currentUserId)),
+                        key: ValueKey((
+                          widget.api,
+                          widget.api.sessionEpoch,
+                          roomInfo.currentUserId
+                        )),
                         load: widget.api.activatedChatTools,
                         activate: widget.api.activateChatTool,
                         tools: {
                           'stats': statisticsChatTool,
                           'betting': ChatTool(
-                            id: 'betting', name: '下注助手', icon: CupertinoIcons.square_grid_2x2,
+                            id: 'betting',
+                            name: '下注助手',
+                            icon: CupertinoIcons.square_grid_2x2,
                             onTap: () => showCupertinoDialog<void>(
                               context: context,
                               builder: (dialogContext) => CupertinoAlertDialog(
                                 title: const Text('下注助手'),
                                 content: const Text('功能开发中'),
-                                actions: [CupertinoDialogAction(child: const Text('关闭'), onPressed: () => Navigator.pop(dialogContext))],
+                                actions: [
+                                  CupertinoDialogAction(
+                                      child: const Text('关闭'),
+                                      onPressed: () =>
+                                          Navigator.pop(dialogContext))
+                                ],
                               ),
                             ),
                           ),

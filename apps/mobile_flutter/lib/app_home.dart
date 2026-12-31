@@ -710,6 +710,7 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
     unawaited(_identityCache().then<void>((_) {}, onError: (Object _) {}));
     if (widget.localOnly) {
       unawaited(_prepareLocalOutbox().catchError((Object _) {}));
+      unawaited(_prepareLocalMediaOutbox());
     }
     if (!widget.localOnly) _startAuthorizedHome();
   }
@@ -717,8 +718,23 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
   final ValueNotifier<bool> _dispatchReady = ValueNotifier(false);
   bool get _hasVerifiedSession =>
       !widget.localOnly && (widget.verifiedSession?.value ?? true);
-  void _syncSessionReadiness() =>
-      _dispatchReady.value = _hasVerifiedSession && !_disposed;
+  void _syncSessionReadiness() {
+    final wasReady = _dispatchReady.value;
+    _dispatchReady.value = _authorizedHomeStarted && _hasVerifiedSession && !_disposed;
+    if (!_dispatchReady.value) {
+      _stopFriendRequests();
+      _updateRetry?.cancel();
+      _updateRetry = null;
+    } else if (!wasReady) {
+      _ensureFriendRequests();
+      // Version metadata is a business request, independent of Matrix sync.
+      unawaited(_checkForAppUpdate());
+      final media = _mediaOutbox;
+      if (media != null && _mediaTransportReady && media.active) {
+        unawaited(media.recover().catchError((Object _) {}));
+      }
+    }
+  }
   bool _authorizedHomeStarted = false;
   Future<void>? _localOutboxFlight;
 
@@ -938,9 +954,9 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
       },
       onFriendRequest: () async {
         if (!_currentStartup(generation)) return;
-        // 好友申请：桌面角标 + 通讯录红点（登录会话内）。
+        // Fetch first; badge reconciliation must not block an incoming alert.
+        _friendPoller?.wake();
         await NotificationSystemHandle.coordinator?.refreshLauncherBadge();
-        if (mounted) await _pollFriendRequests();
       },
     );
     // chatflow/call 通道：仅保留 Flutter→原生 dismiss（收起原生前台服务/
@@ -967,8 +983,7 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
     }));
     unawaited(_identityCache());
     unawaited(_verifyDataIntegrity());
-    unawaited(_checkForAppUpdate());
-    unawaited(_startFriendRequestWatch());
+    _ensureFriendRequests();
     // 通知系统登录会话内只启动一次（保活/看门狗/引导在其就绪后接力）。
     // 历史缺陷：这里曾并发调用两次 _startNotificationSystem，产生两套
     // eventSource/coordinator/dedup，首套泄漏整个会话（双声/双震/双通知）。
@@ -1319,12 +1334,24 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (widget.localOnly) return;
+    if (state == AppLifecycleState.resumed) _ensureFriendRequests();
+    _friendPoller?.setForeground(state == AppLifecycleState.resumed);
     _pushTapRouter?.setForeground(state == AppLifecycleState.resumed);
     if (state == AppLifecycleState.resumed) {
       unawaited(NativeMessagePolicy.shared
           .routePendingTap(_openConversationFromNotification));
       unawaited(_resumeMomentUploads());
       _retryFailedRoomLeaseCancels();
+    }
+    if (state == AppLifecycleState.resumed &&
+        _hasVerifiedSession &&
+        _updateRetry?.isActive != true) {
+      final last = _lastUpdateCheckAt;
+      if (last == null ||
+          DateTime.now().difference(last) >= const Duration(minutes: 30)) {
+        _updateRetries = 0;
+        unawaited(_checkForAppUpdate());
+      }
     }
     if (!_matrixReady) return;
     if (state == AppLifecycleState.resumed) {
@@ -1394,16 +1421,6 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
     if (appResumed) {
       callUi.handleAppResumed();
     }
-    // 用户从后台回到前台时补一次更新检查（30 分钟节流）：
-    // 仅靠冷启动会让长期驻留的会话长时间收不到更新提醒。
-    if (state != AppLifecycleState.resumed) return;
-    final last = _lastUpdateCheckAt;
-    if (last != null &&
-        DateTime.now().difference(last) < const Duration(minutes: 30)) {
-      return;
-    }
-    _lastUpdateCheckAt = DateTime.now();
-    unawaited(_checkForAppUpdate());
   }
 
   Timer? _backgroundCallPermissionTimer;
@@ -1422,36 +1439,67 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
     }
   }
 
-  Timer? _friendRequestPollTimer;
-  FriendRequestWatch? _friendRequestWatch;
-  final ValueNotifier<int> pendingFriendRequests = ValueNotifier<int>(0);
+  FriendRequestPoller? _friendPoller;
+  int _friendGeneration = 0;
+  int? _friendEpoch;
+  String? _friendAccount;
+  final pendingFriendRequests = FriendRequestUpdates();
 
-  Future<void> _startFriendRequestWatch() =>
-      _runStartup(_startFriendRequestWatchFor);
+  void _stopFriendRequests() {
+    _friendGeneration++;
+    _friendPoller?.dispose();
+    _friendPoller = null;
+    _friendAccount = null;
+    _friendEpoch = null;
+  }
 
-  Future<void> _startFriendRequestWatchFor(int generation) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      if (!_currentStartup(generation)) return;
-      final notifier = FriendRequestNotifier();
-      _friendRequestWatch = FriendRequestWatch(widget.api, prefs,
-          notifier: notifier,
-          accountKey: widget.matrix.userId ?? '',
-          onOutgoingAcceptedChanged: (_) => _refreshAfterFriendChanges(),
-          onPendingCount: (count) {
-            if (_currentStartup(generation)) {
-              pendingFriendRequests.value = count;
-            }
-          });
-      _friendRequestPollTimer?.cancel();
-      _friendRequestPollTimer = Timer.periodic(
-        const Duration(seconds: 5),
-        (_) => unawaited(_pollFriendRequests()),
-      );
-      await _pollFriendRequests();
-    } catch (_) {
-      // 通知巡检失败不能影响主流程。
+  // Friend requests belong to the verified business session. Matrix initial
+  // sync, push registration and local notification permission may still wait.
+  void _ensureFriendRequests() {
+    if (!_authorizedHomeStarted || !_hasVerifiedSession || _disposed) return;
+    final api = widget.api;
+    final epoch = api.sessionEpoch;
+    final account = widget.matrix.userId;
+    if (account == null || account.isEmpty) return;
+    if (_friendPoller != null &&
+        _friendEpoch == epoch &&
+        _friendAccount == account) {
+      return;
     }
+    _stopFriendRequests();
+    final generation = _friendGeneration;
+    _friendAccount = account;
+    _friendEpoch = epoch;
+    bool current() =>
+        mounted &&
+        !_disposed &&
+        generation == _friendGeneration &&
+        _hasVerifiedSession &&
+        identical(widget.api, api) &&
+        api.sessionEpoch == epoch &&
+        widget.matrix.userId == account;
+    FriendRequestWatch? watch;
+    _friendPoller = FriendRequestPoller(() async {
+      if (!current()) return;
+      final prefs = await SharedPreferences.getInstance();
+      if (!current()) return;
+      watch ??= FriendRequestWatch(api, prefs,
+          notifier: FriendRequestNotifier(),
+          isCurrent: current,
+          accountKey: account,
+          onOutgoingAcceptedChanged: (_) => _refreshAfterFriendChanges(),
+          onSnapshot: pendingFriendRequests.publish);
+      try {
+        await watch!.poll();
+      } finally {
+        // The cache already throttles profile reads, independently of alerts.
+        if (current()) unawaited(_chatIdentityCache?.refreshContactsQuietly());
+      }
+    },
+        foreground: WidgetsBinding.instance.lifecycleState != AppLifecycleState.paused,
+        online: !_syncWatchdogStarted ||
+            syncWatchdog.transportAvailable.value != false)
+      ..wake();
   }
 
   /// 好友关系变化后：身份缓存立即重载 → 通讯录/消息页即时刷新。
@@ -1460,21 +1508,7 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
       final cache = await _identityCache();
       await cache.refresh();
     } catch (_) {}
-    pendingFriendRequests.value = pendingFriendRequests.value; // 触发监听重建
     if (mounted) setState(() {});
-  }
-
-  Future<void> _pollFriendRequests() async {
-    final watch = _friendRequestWatch;
-    if (watch == null) return;
-    try {
-      pendingFriendRequests.value = await watch.poll();
-    } catch (_) {
-      // 下个周期重试。
-    }
-    // BUG 1：好友申请轮询周期（60s）顺带静默刷新好友资料——好友改头像
-    // 后通讯录/消息页/朋友圈在下个周期内自动更新，禁止等待重启。
-    unawaited(_chatIdentityCache?.refreshContactsQuietly());
   }
 
   void _openFriendRequests() {
@@ -1636,14 +1670,61 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
   /// Silent best-effort check; network failures must never block the session.
   /// 诊断构建（LIUHETONG_IN_APP_UPDATE=false）整体跳过，避免
   /// "下载 APK 并拉起安装"高危行为参与安全软件误报判定。
+  Timer? _updateRetry;
+  int _updateRetries = 0;
+  bool _updateInFlight = false;
+  static const _updateDelays = [5, 30, 120];
+
   Future<void> _checkForAppUpdate() async {
-    if (!AppConfig.inAppUpdateEnabled) return;
-    AppUpdateInfo? info;
-    try {
-      info = parseAppUpdate(await widget.api.latestAppUpdate());
-    } catch (_) {
+    if (!AppConfig.inAppUpdateEnabled ||
+        _updateInFlight ||
+        !_hasVerifiedSession ||
+        _disposed) {
       return;
     }
+    _updateRetry?.cancel();
+    _updateRetry = null;
+    _updateInFlight = true;
+    final api = widget.api;
+    final epoch = api.sessionEpoch;
+    bool current() =>
+        mounted && !_disposed && identical(api, widget.api) &&
+        epoch == api.sessionEpoch && _hasVerifiedSession;
+    try {
+      AppUpdateInfo? info;
+      try {
+        info = parseAppUpdate(await api.latestAppUpdate());
+      } catch (error) {
+        if (!current()) return;
+        _lastUpdateCheckAt = null;
+        if (error is BusinessApiException &&
+            error.statusCode >= 400 &&
+            error.statusCode < 500 &&
+            !const [408, 429].contains(error.statusCode)) {
+          return;
+        }
+        if (_updateRetries < _updateDelays.length) {
+          final seconds = _updateDelays[_updateRetries++];
+          final minimum = error is BusinessApiException
+              ? error.retryAfterSeconds ?? 0 : 0;
+          _updateRetry = Timer(Duration(seconds: minimum > seconds ? minimum : seconds), () {
+            if (current() && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+              unawaited(_checkForAppUpdate());
+            }
+          });
+        }
+        return;
+      }
+      if (!current()) return;
+      _lastUpdateCheckAt = DateTime.now();
+      _updateRetries = 0;
+      await _presentAppUpdate(info, current);
+    } finally {
+      _updateInFlight = false;
+    }
+  }
+
+  Future<void> _presentAppUpdate(AppUpdateInfo? info, bool Function() current) async {
     final pending = resolvePendingUpdate(
       info: info,
       currentBuild: AppConfig.appBuildNumber,
@@ -1664,7 +1745,7 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
       return;
     }
     // 强制更新：即使弹窗因任何原因被关闭，也立即重新弹出，直到更新完成。
-    while (mounted &&
+    while (current() &&
         pending.latestBuild > _deferredUpdateBuild &&
         requiresForcedUpdate(pending, AppConfig.appBuildNumber)) {
       await showAppUpdateDialog(
@@ -1720,6 +1801,7 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
     final manager = NetworkStateManager.shared ??= NetworkStateManager();
     void transportListener() {
       final available = syncWatchdog.transportAvailable.value;
+      if (available != null) _friendPoller?.setOnline(available);
       if (available != null) manager.report(transportAvailable: available);
     }
 
@@ -1927,60 +2009,99 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
   VoidCallback? _removeMediaNetworkListener;
   int _mediaBindingEpoch = 0;
 
-  Future<void> _bindMediaOutbox(NetworkStateManager network) async {
+  Future<MediaOutboxRecoveryService?>? _openingMedia;
+  bool _mediaTransportReady = false;
+
+  Future<MediaOutboxRecoveryService?> _prepareLocalMediaOutbox() {
+    final ready = _mediaOutbox;
+    if (ready != null && ready.active) return Future.value(ready);
+    final pending = _openingMedia;
+    if (pending != null) return pending;
+    late final Future<MediaOutboxRecoveryService?> opening;
+    opening = _openMediaStore().whenComplete(() {
+      if (identical(_openingMedia, opening)) _openingMedia = null;
+    });
+    return _openingMedia = opening;
+  }
+
+  Future<MediaOutboxRecoveryService?> _openMediaStore() async {
     final matrix = widget.matrix;
     final account = matrix.userId;
     final identity = matrix.sendPreparationIdentity;
-    final generation = _startup.generation;
-    final bindingEpoch = ++_mediaBindingEpoch;
+    final bindingEpoch = _mediaBindingEpoch;
+    final api = widget.api;
+    final epoch = api.sessionEpoch;
     bool current() =>
         mounted &&
         !_disposed &&
-        _currentStartup(generation) &&
         bindingEpoch == _mediaBindingEpoch &&
+        identical(widget.api, api) &&
+        api.sessionEpoch == epoch &&
         identical(widget.matrix, matrix) &&
         matrix.userId == account &&
         matrix.sendPreparationIdentity == identity;
+    bool canDispatch() =>
+        current() && _mediaTransportReady && _hasVerifiedSession && _matrixReady;
     try {
       final binding = await matrix.secureSessionStore?.matrixBinding();
       if (!current() ||
           binding == null ||
           binding.matrixUserId != account ||
+          binding.deviceId != matrix.deviceId ||
           binding.homeserver != matrix.homeserver.toString()) {
-        return;
+        return null;
       }
       final store =
           SqliteMediaOutboxStore(owner: MediaOutboxOwner.fromBinding(binding));
       final service = MediaOutboxRecoveryService(
           store: store,
           isCurrentOwner: current,
+          canDispatch: canDispatch,
           failureReason: (error) => error is MediaTransferLimitException
               ? 'memory-limit:${error.maximumPayloadBytes}'
               : null,
           authorize: (task) async =>
-              current() && await matrix.authorizeSendToRoom(task.roomId),
+              canDispatch() && await matrix.authorizeSendToRoom(task.roomId),
           send: (task, source) =>
-              sendPersistedMedia(matrix, task, source, current: current));
+              sendPersistedMedia(matrix, task, source, current: canDispatch));
       _mediaOutbox = service;
-      matrix.bindDurableMediaOutbox(service);
       MediaOutboxRecoveryService.shared = service;
-      void retry() {
-        if (current() && network.current != NetworkState.offline) {
-          unawaited(service.recover().catchError((Object _) {}));
-        }
-      }
-
-      network.state.addListener(retry);
-      _removeMediaNetworkListener = () => network.state.removeListener(retry);
-      retry();
+      return service;
     } catch (_) {
-      // No unsafe storage fallback. A send entry surfaces the typed failure;
-      // existing durable rows remain untouched until the native store is ready.
+      // Never fall back to an unprotected or cross-account queue.
+      return null;
     }
+  }
+
+  Future<void> _bindMediaOutbox(NetworkStateManager network) async {
+    final generation = _startup.generation;
+    final service = await _prepareLocalMediaOutbox();
+    if (service == null ||
+        !service.active ||
+        !_currentStartup(generation) ||
+        !identical(service, _mediaOutbox)) {
+      return;
+    }
+    widget.matrix.bindDurableMediaOutbox(service);
+    _mediaTransportReady = true;
+    void retry() {
+      if (_currentStartup(generation) &&
+          service.active &&
+          _hasVerifiedSession &&
+          network.current != NetworkState.offline) {
+        unawaited(service.recover().catchError((Object _) {}));
+      }
+    }
+
+    network.state.addListener(retry);
+    _removeMediaNetworkListener = () => network.state.removeListener(retry);
+    retry();
   }
 
   void _disposeOutbox() {
     _mediaBindingEpoch++;
+    _openingMedia = null;
+    _mediaTransportReady = false;
     _removeMediaNetworkListener?.call();
     _removeMediaNetworkListener = null;
     final media = _mediaOutbox;
@@ -2059,6 +2180,7 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
             MatrixSyncWatchdog(
               target: watchdogTarget,
               transport: ConnectivityPlusTransportMonitor(),
+              onTransportSwitch: () => _friendPoller?.wake(),
               onRecoveryDiagnostic: (action, signal, elapsed) {
                 if (_disposed) return;
                 ChatDiagnostics.instance.record(
@@ -2929,7 +3051,7 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
           : PerformanceStage.roomDisplayCacheMiss);
       Future<PersistentOutboxManager?>? pendingOutbox;
       trace.mark(PerformanceStage.outboxPreparationStarted);
-      if (widget.localOnly || _localOutboxFlight != null) {
+      if (widget.localOnly || _localOutboxFlight != null || (cachedEntry && _outbox == null)) {
         final ready = _prepareLocalOutbox();
         if (cachedEntry) {
           pendingOutbox =
@@ -3021,6 +3143,7 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
                             ?.contactsByMatrixId[lease.roomInfo.directPeerId]),
                 outbox: _outbox,
                 pendingOutbox: pendingOutbox,
+                pendingMediaOutbox: _prepareLocalMediaOutbox,
                 onCreateGroup: _createGroupChat,
                 // BUG-16：聊天信息页入口携带当前对端，发起群聊默认选中。
                 onCreateGroupWithPeer: _createGroupChat,
@@ -3246,6 +3369,7 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _updateRetry?.cancel();
     widget.verifiedSession?.removeListener(_syncSessionReadiness);
     _dispatchReady.value = false;
     _disposed = true;
@@ -3258,8 +3382,7 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
     if (!_syncWatchdogStarted) _disposeOutbox();
     WidgetsBinding.instance.removeObserver(this);
     _unreadSubscription?.cancel();
-    _friendRequestPollTimer?.cancel();
-    _friendRequestPollTimer = null;
+    _stopFriendRequests();
     _backgroundCallPermissionTimer?.cancel();
     _backgroundCallPermissionTimer = null;
     _disposeSyncWatchdog();
@@ -3280,6 +3403,7 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
 
   Future<void> _closeHomeResources() async {
     if (!_matrixReady) return;
+    _stopFriendRequests();
     _matrixReady = false;
     widget.startupHandoff?.retire();
     if (mounted && !_disposed) setState(() {});
@@ -3302,7 +3426,6 @@ final class _AppHomeState extends State<AppHome> with WidgetsBindingObserver {
     await stop(_closeMediaPrefetch);
     await stop(_startup.close);
 
-    _friendRequestPollTimer?.cancel();
     _backgroundCallPermissionTimer?.cancel();
     await stop(() async {
       await _nativePushBridge?.uninstall();

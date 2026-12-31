@@ -27,6 +27,12 @@ enum ChatDiagnosticStage {
   refreshResultSuperseded,
   matrixSyncSoftKick,
   matrixSyncHardRestart,
+  friendRequestSubmit,
+  friendRequestPollGap,
+  friendRequestArrival,
+  matrixDirectArrival,
+  matrixGroupArrival,
+  textOutboxAck,
   momentPrepare,
   momentVideoBegin,
   momentVideoPut,
@@ -48,6 +54,12 @@ enum ChatDiagnosticStage {
         refreshResultSuperseded => 'result_superseded',
         matrixSyncSoftKick => 'matrix_sync_soft_kick',
         matrixSyncHardRestart => 'matrix_sync_hard_restart',
+        friendRequestSubmit => 'friend_request_submit',
+        friendRequestPollGap => 'friend_request_poll_gap',
+        friendRequestArrival => 'friend_request_arrival',
+        matrixDirectArrival => 'matrix_direct_arrival',
+        matrixGroupArrival => 'matrix_group_arrival',
+        textOutboxAck => 'text_outbox_ack',
         momentPrepare => 'moment_prepare',
         momentVideoBegin => 'moment_video_begin',
         momentVideoPut => 'moment_video_put',
@@ -82,6 +94,7 @@ enum ChatDiagnosticLifecycle { foreground, background, unknown }
 
 bool _allowedDiagnosticOutcome(
     ChatDiagnosticStage stage, ChatDiagnosticError error) {
+  if (_deliveryStages.contains(stage)) return error == ChatDiagnosticError.slow;
   if (_isMomentStage(stage)) {
     return error == ChatDiagnosticError.timeout ||
         error == ChatDiagnosticError.network ||
@@ -102,6 +115,23 @@ bool _allowedDiagnosticOutcome(
 bool _isWatchdogStage(ChatDiagnosticStage stage) =>
     stage == ChatDiagnosticStage.matrixSyncSoftKick ||
     stage == ChatDiagnosticStage.matrixSyncHardRestart;
+
+const _deliveryStages = {
+  ChatDiagnosticStage.friendRequestSubmit,
+  ChatDiagnosticStage.friendRequestPollGap,
+  ChatDiagnosticStage.friendRequestArrival,
+  ChatDiagnosticStage.matrixDirectArrival,
+  ChatDiagnosticStage.matrixGroupArrival,
+  ChatDiagnosticStage.textOutboxAck,
+};
+
+bool _validDelayFields(ChatDiagnosticStage stage, int elapsedMs,
+        ChatDiagnosticLifecycle? lifecycle, Object? status, Object? retry) =>
+    !_deliveryStages.contains(stage) ||
+    (elapsedMs >= 15000 &&
+        lifecycle != null &&
+        status == null &&
+        retry == null);
 
 const _momentStages = {
   ChatDiagnosticStage.momentPrepare,
@@ -647,6 +677,10 @@ final class _Event {
       return null;
     }
     if (!_allowedDiagnosticOutcome(stages.first, errors.first)) return null;
+    if (!_validDelayFields(
+        stages.first, elapsed, lifecycle.firstOrNull, status, retry)) {
+      return null;
+    }
     return _Event(
       stages.first,
       errors.first,
@@ -791,6 +825,7 @@ final class ChatDiagnostics {
   bool _networkStageSupported = true;
   bool _watchdogStageSupported = true;
   bool _momentStageSupported = true;
+  bool _deliverySupported = true;
   int get pendingCount =>
       _pending.length +
       _pendingOperations.length +
@@ -881,6 +916,7 @@ final class ChatDiagnostics {
     _networkStageSupported = true;
     _watchdogStageSupported = true;
     _momentStageSupported = true;
+    _deliverySupported = true;
     _failures = 0;
     _nextAllowed = null;
     final abort = _abort;
@@ -902,6 +938,11 @@ final class ChatDiagnostics {
       return;
     }
     if (!_allowedDiagnosticOutcome(stage, error)) return;
+    if ((!_deliverySupported && _deliveryStages.contains(stage)) ||
+        !_validDelayFields(
+            stage, elapsed.inMilliseconds, lifecycle, status, retryCount)) {
+      return;
+    }
     if (_isWatchdogStage(stage) && !_watchdogStageSupported) {
       _recordLoss(events: count.clamp(1, 1000000));
       return;
@@ -1400,8 +1441,7 @@ final class ChatDiagnostics {
       if (identical(_abort, abort)) _abort = null;
     }
     if (epoch != _epoch) return;
-    if (status == 422 && events.any((event) => _isMomentStage(event.stage))) {
-      _disableMomentStageExtension();
+    if (status == 422 && _disableRejectedEventExtension(events)) {
       _failures = 0;
       _nextAllowed = _now().add(const Duration(minutes: 1));
       _pendingOperations.releaseFrozen();
@@ -1579,17 +1619,27 @@ final class ChatDiagnostics {
     _reportedNetworkDrops = networks.droppedAttempts + networks.droppedRequests;
   }
 
-  void _disableMomentStageExtension() {
-    _momentStageSupported = false;
+  bool _disableRejectedEventExtension(List<_Event> events) {
+    final delivery =
+        events.any((event) => _deliveryStages.contains(event.stage));
+    if (delivery) {
+      _deliverySupported = false;
+    } else if (events.any((event) => _isMomentStage(event.stage))) {
+      _momentStageSupported = false;
+    } else {
+      return false;
+    }
+    bool unsupported(ChatDiagnosticStage stage) =>
+        delivery ? _deliveryStages.contains(stage) : _isMomentStage(stage);
     for (final key in _pending.keys.toList(growable: false)) {
-      if (_isMomentStage(key.$1)) _removePendingEvent(key);
+      if (unsupported(key.$1)) _removePendingEvent(key);
     }
     for (var i = 0; i < _regionalBackfill.length; i++) {
       final old = _regionalBackfill[i];
       _regionalBackfill[i] = ChatDiagnosticBatch._(
         old.version,
         old.platform,
-        old._events.where((event) => !_isMomentStage(event.stage)).toList(),
+        old._events.where((event) => !unsupported(event.stage)).toList(),
         old._frames,
         old._operations,
         operationExtensionsSupported: old._operationExtensionsSupported,
@@ -1607,6 +1657,7 @@ final class ChatDiagnostics {
         batch._networkRequests.isEmpty &&
         batch._frameWindows.isEmpty &&
         batch._diagnosticLoss == null);
+    return true;
   }
 
   void _disableRequestExtension() {
@@ -1895,9 +1946,7 @@ final class ChatDiagnostics {
         );
       }
       _failures = 0;
-    } else if (status == 422 &&
-        events.any((event) => _isMomentStage(event.stage))) {
-      _disableMomentStageExtension();
+    } else if (status == 422 && _disableRejectedEventExtension(events)) {
       _failures = 0;
     } else if (status == 422 && requests.isNotEmpty) {
       _disableRequestExtension();
@@ -2530,6 +2579,10 @@ final class ChatDiagnostics {
                   if (v.name == item['lifecycle']) lifecycle = v;
                 }
                 if (item['lifecycle'] != null && lifecycle == null) {
+                  continue;
+                }
+                if (!_validDelayFields(
+                    stage, elapsed, lifecycle, status, retry)) {
                   continue;
                 }
                 final e = _Event(

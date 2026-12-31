@@ -1908,12 +1908,21 @@ final class _FriendRequestsPageState extends State<FriendRequestsPage> {
   void initState() {
     super.initState();
     _snapshot = FriendRequestSnapshotStores.shared?.read();
+    widget.pendingRequests?.addListener(_pendingChanged);
     unawaited(_load());
+  }
+
+  void _pendingChanged() {
+    if (!_disposed && mounted) unawaited(_load());
   }
 
   @override
   void didUpdateWidget(covariant FriendRequestsPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.pendingRequests != widget.pendingRequests) {
+      oldWidget.pendingRequests?.removeListener(_pendingChanged);
+      widget.pendingRequests?.addListener(_pendingChanged);
+    }
     if (!identical(oldWidget.api, widget.api) ||
         oldWidget.identityCache != widget.identityCache ||
         _verifiedEpoch != widget.api.sessionEpoch) {
@@ -1941,6 +1950,7 @@ final class _FriendRequestsPageState extends State<FriendRequestsPage> {
 
   @override
   void dispose() {
+    widget.pendingRequests?.removeListener(_pendingChanged);
     _disposed = true;
     _generation++;
     super.dispose();

@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
 
 import '../network_state_manager.dart';
+import '../delivery_delay.dart';
 import 'server_retry_policy.dart';
 import 'outbox_message.dart';
 import 'outbox_store.dart';
@@ -221,6 +222,7 @@ final class PersistentOutboxManager extends ChangeNotifier {
   Future<bool> settleAttempt(OutboxMessage attempt, OutboxStatus status,
       {Object? error, String? reason}) async {
     if (_disposed || attempt.accountId != accountId) return false;
+    final delay = status == OutboxStatus.sent ? DeliveryDelay() : null;
     var retries = attempt.serverRetryCount;
     DateTime? deadline;
     if (error != null && isRetryableServerFailure(error)) {
@@ -236,6 +238,7 @@ final class PersistentOutboxManager extends ChangeNotifier {
       }
     }
     try {
+      final settledAt = now;
       final changed = await store.updateStatus(attempt.localId, status,
           accountId: accountId,
           from: const {OutboxStatus.sending},
@@ -243,12 +246,15 @@ final class PersistentOutboxManager extends ChangeNotifier {
           serverRetryCount: retries,
           nextServerRetryAt: deadline,
           clearNextServerRetryAt: deadline == null,
-          updatedAt: now,
+          updatedAt: settledAt,
           lastError: reason,
           clearLastError: reason == null);
       lastError = null;
       if (changed) {
         _recordAcknowledgement(attempt.localId, status);
+        if (!_disposed && status == OutboxStatus.sent) {
+          delay?.acknowledged(settledAt.difference(attempt.createdAt));
+        }
         _notify();
       }
       return changed;
